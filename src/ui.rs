@@ -420,7 +420,7 @@ fn format_tree_entry(entry: &TreeEntry) -> Line<'static> {
         Line::from(vec![
             Span::styled(format!(" {prefix}"), Style::default().fg(Color::DarkGray)),
             Span::styled(
-                format!("{}/", entry.name),
+                format!("{}/", single_line(&entry.name)),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -433,7 +433,7 @@ fn format_tree_entry(entry: &TreeEntry) -> Line<'static> {
             .unwrap_or_default();
         Line::from(vec![
             Span::styled(format!(" {prefix}"), Style::default().fg(Color::DarkGray)),
-            Span::raw(entry.name.clone()),
+            Span::raw(single_line(&entry.name)),
             Span::styled(size_str, Style::default().fg(Color::DarkGray)),
         ])
     }
@@ -689,7 +689,10 @@ fn draw_transfers(f: &mut Frame, app: &mut App, area: Rect) {
                 format!(" [{kind_str}] "),
                 Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("{} ", tf.filename)),
+            // Escaped the same way as in the log. ratatui would drop the
+            // control characters anyway, but silently, so a name shown here
+            // would not match the one in the log.
+            Span::raw(format!("{} ", single_line(&tf.filename))),
             Span::styled(
                 format!("({}) ", tf.peer),
                 Style::default().fg(Color::DarkGray),
@@ -888,6 +891,75 @@ mod tests {
             dir.to_path_buf(),
             None,
         )
+    }
+
+    /// Draw the whole dashboard into an in-memory terminal and return what
+    /// it shows, one line per row.
+    fn render(app: &mut App, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| draw(f, app)).expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn transfer(
+        id: u64,
+        name: &str,
+        kind: TransferKind,
+        total: Option<u64>,
+        done: u64,
+    ) -> TransferInfo {
+        TransferInfo {
+            id,
+            peer: "192.0.2.7:4000".parse().expect("address"),
+            filename: name.to_string(),
+            kind,
+            total_bytes: total.unwrap_or(0),
+            transferred: done,
+            started: Instant::now(),
+            size_known: total.is_some(),
+        }
+    }
+
+    /// Run tree walks until the first one has finished.
+    fn wait_for_tree(app: &mut App) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !app.tree_loaded {
+            assert!(Instant::now() < deadline, "the walk never finished");
+            app.refresh_tree_if_needed();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn control_characters_in_names_are_shown_escaped() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        // Windows does not allow control characters in file names.
+        let on_disk = cfg!(unix).then_some("disk\u{1b}[2Jname");
+        if let Some(name) = on_disk {
+            std::fs::write(dir.path().join(name), b"x").expect("test file");
+        }
+        let mut app = app_for(dir.path());
+        let requested = "evil\u{1b}[31mred\nnext";
+        app.transfers = vec![transfer(1, requested, TransferKind::Download, Some(10), 0)];
+        wait_for_tree(&mut app);
+
+        // ratatui drops control characters from its buffer on its own, so
+        // checking that no escape reached the screen would pass either way.
+        // What shows the escaping happened is the escaped text being there.
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains(&single_line(requested)), "{screen}");
+        if let Some(name) = on_disk {
+            assert!(screen.contains(&single_line(name)), "{screen}");
+        }
     }
 
     #[test]
