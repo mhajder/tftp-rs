@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -35,7 +35,8 @@ pub struct App {
     pub bind: IpAddr,
     pub interface: Option<String>,
     pub port: u16,
-    pub http_port: Option<u16>,
+    /// Where the HTTP file server listens, if it is on.
+    pub http_addr: Option<SocketAddr>,
     pub dir: PathBuf,
     pub online: bool,
     pub logs: VecDeque<String>,
@@ -67,7 +68,7 @@ impl App {
         bind: IpAddr,
         interface: Option<String>,
         port: u16,
-        http_port: Option<u16>,
+        http_addr: Option<SocketAddr>,
         dir: PathBuf,
         log_writer: Option<BufWriter<File>>,
     ) -> Self {
@@ -83,7 +84,7 @@ impl App {
             bind,
             interface,
             port,
-            http_port,
+            http_addr,
             dir,
             online: false,
             logs: VecDeque::new(),
@@ -285,6 +286,15 @@ fn get_interface_ips(bind: IpAddr, interface: Option<&str>) -> Vec<String> {
     ips.sort();
     ips.dedup();
     ips
+}
+
+/// Whether `ip` is one of the addresses of the network interface `name`,
+/// alias labels included (see [`interface_matches`]).
+pub fn interface_has_address(name: &str, ip: IpAddr) -> bool {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .iter()
+        .any(|iface| interface_matches(&iface.name, name) && iface.addr.ip() == ip)
 }
 
 /// Whether an address reported under `label` belongs to the device `wanted`.
@@ -508,13 +518,17 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::Cyan),
     ));
 
-    if let Some(hp) = app.http_port {
+    if let Some(http) = app.http_addr {
         spans.push(Span::raw("  |  "));
         spans.push(Span::styled("HTTP: ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(
-            format!("{hp}"),
-            Style::default().fg(Color::Cyan),
-        ));
+        // The port alone when HTTP shares the TFTP address, the full address
+        // when --http-bind put it somewhere else.
+        let value = if http.ip() == app.bind {
+            http.port().to_string()
+        } else {
+            http.to_string()
+        };
+        spans.push(Span::styled(value, Style::default().fg(Color::Cyan)));
     }
 
     spans.push(Span::raw("  |  "));

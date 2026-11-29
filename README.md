@@ -63,7 +63,7 @@ while it does.
 - **TUI dashboard**: real-time view of server status, shared files tree, active transfers with progress bars, and timestamped scrollable logs
 - **Interface discovery**: with a wildcard bind, displays the host's non-loopback addresses in the header (IPv4 for `0.0.0.0`, IPv4 and IPv6 for `::`) and refreshes them every 10 seconds; adding `--interface` narrows that to the named device's addresses, loopback included, because those are the ones the server answers on; with an explicit `--bind` it shows the one address in use
 - **Scrollable panels**: Tab to cycle focus between Shared Files, Active Transfers, and Logs panels; Up/Down to scroll
-- **HTTP file server**: optional HTTP server for browser-based directory browsing and file downloads (`--http-port`); uploads still in progress are neither listed nor served
+- **HTTP file server**: optional HTTP server for browser-based directory browsing and file downloads (`--http-port`), on its own address if you like (`--http-bind`); uploads still in progress are neither listed nor served
 - **Headless mode**: without a terminal, as under systemd or in a container, it logs to stdout instead of drawing the dashboard (or force it with `--headless`), and shuts down cleanly on SIGTERM or Ctrl+C
 - **Log file export**: optionally write all logs to a file with `--log-file`
 
@@ -137,6 +137,9 @@ tftp-rs -d /srv/tftp -l /var/log/tftp.log
 # Enable HTTP file server alongside TFTP
 tftp-rs -d /srv/tftp --http-port 8080
 
+# Serve TFTP to the network, but keep HTTP on this host only
+tftp-rs -d /srv/tftp --http-port 8080 --http-bind 127.0.0.1
+
 # Run as a service: log to stdout, no dashboard (automatic without a terminal)
 tftp-rs -d /srv/tftp --headless
 
@@ -170,6 +173,7 @@ Options:
   -d, --dir <DIR>                      Directory to serve / receive files [default: .]
   -l, --log-file <LOG_FILE>            Optional file path to write logs to
       --http-port <PORT>               Enable HTTP file server on the specified port
+      --http-bind <ADDR>               Local IP address for the HTTP server [default: --bind]
   -t, --timeout <MS>                   Reply timeout in milliseconds, at least 1 [default: 500]
       --max-timeout <SECS>             Largest RFC 2349 timeout a client may ask for (0 = refuse) [default: 10]
       --max-block-size <BYTES>         Max negotiable blksize, 0 or at least 8 (0 = OS auto-detect) [default: 0]
@@ -191,6 +195,10 @@ source address per reply. Passing an explicit `--bind` address guarantees
 replies leave from the address the client contacted, which is what multi-homed
 hosts and VPN setups need. Embedders can enforce that with
 `server::validate_bind_addr`.
+
+With `--interface`, an `--http-bind` address has to be one of that
+interface's addresses (or a wildcard). Any other address could never be
+reached, so startup refuses it.
 
 ### 🎮 TUI Controls
 

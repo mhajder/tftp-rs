@@ -54,6 +54,12 @@ struct Cli {
     #[arg(long)]
     http_port: Option<u16>,
 
+    /// Local IP address for the HTTP file server. Defaults to --bind. Give
+    /// 127.0.0.1, for instance, to serve TFTP to the network while keeping
+    /// HTTP on this host.
+    #[arg(long, requires = "http_port")]
+    http_bind: Option<IpAddr>,
+
     /// Reply timeout in milliseconds. Lower values speed up transfers in
     /// unstable environments at the cost of more retransmissions.
     #[arg(short, long, default_value_t = 500)]
@@ -122,6 +128,34 @@ struct Cli {
     headless: bool,
 }
 
+/// Refuse an `--http-bind` address the HTTP server could never be reached on.
+///
+/// `--interface` ties the HTTP socket to that device as well. An address
+/// that belongs to another one, such as 127.0.0.1 next to `--interface eth0`,
+/// still binds, but connections to it arrive on the other device and are
+/// dropped, so the server would look up and answer nothing. A wildcard
+/// address is fine: the interface is what narrows it.
+fn check_http_bind(interface: Option<&str>, http_bind: Option<IpAddr>) -> Result<()> {
+    if let (Some(interface), Some(http_bind)) = (interface, http_bind)
+        && !http_bind.is_unspecified()
+        && !ui::interface_has_address(interface, http_bind)
+    {
+        anyhow::bail!(
+            "--http-bind {http_bind} is not an address of --interface {interface}, so the HTTP \
+             server could never be reached on it; give one of that interface's addresses, or a \
+             wildcard such as 0.0.0.0"
+        );
+    }
+    Ok(())
+}
+
+/// Where the HTTP file server listens, if the command line turns it on:
+/// `--http-bind`, or `--bind` without it.
+fn http_addr(cli: &Cli) -> Option<SocketAddr> {
+    cli.http_port
+        .map(|port| SocketAddr::new(cli.http_bind.unwrap_or(cli.bind), port))
+}
+
 /// The server settings the command line asks for.
 fn server_config(cli: &Cli) -> ServerConfig {
     ServerConfig {
@@ -162,6 +196,7 @@ async fn main() -> Result<()> {
     if let Some(interface) = cli.interface.as_deref() {
         server::validate_interface(interface)?;
     }
+    check_http_bind(cli.interface.as_deref(), cli.http_bind)?;
     server::probe_bind(tftp_addr, cli.interface.as_deref())
         .with_context(|| format!("cannot bind TFTP server to {tftp_addr}"))?;
 
@@ -178,14 +213,11 @@ async fn main() -> Result<()> {
 
     // The HTTP listener is bound here and handed to the task, rather than
     // probed and rebound later, so nothing can take the port in between.
-    let http_listener = match cli.http_port {
-        Some(http_port) => {
-            let http_addr = SocketAddr::new(cli.bind, http_port);
-            Some(
-                server::bind_tcp_listener(http_addr, cli.interface.as_deref())
-                    .with_context(|| format!("cannot bind HTTP server to {http_addr}"))?,
-            )
-        }
+    let http_listener = match http_addr(&cli) {
+        Some(http_addr) => Some(
+            server::bind_tcp_listener(http_addr, cli.interface.as_deref())
+                .with_context(|| format!("cannot bind HTTP server to {http_addr}"))?,
+        ),
         None => None,
     };
 
@@ -266,7 +298,7 @@ async fn main() -> Result<()> {
         cli.bind,
         cli.interface.clone(),
         cli.port,
-        cli.http_port,
+        http_addr(&cli),
         dir,
         log_writer,
     );
@@ -665,6 +697,51 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    fn cli_for(args: &[&str]) -> Result<Cli, clap::Error> {
+        let mut argv = vec!["tftp-rs"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv)
+    }
+
+    #[test]
+    fn http_listens_on_its_own_address_when_given_one() {
+        let shared = cli_for(&["--bind", "192.0.2.1", "--http-port", "8080"]).expect("arguments");
+        assert_eq!(http_addr(&shared), Some("192.0.2.1:8080".parse().unwrap()));
+
+        let local =
+            cli_for(&["--http-port", "8080", "--http-bind", "127.0.0.1"]).expect("arguments");
+        assert_eq!(http_addr(&local), Some("127.0.0.1:8080".parse().unwrap()));
+
+        assert_eq!(http_addr(&cli_for(&[]).expect("arguments")), None);
+        assert!(
+            cli_for(&["--http-bind", "127.0.0.1"]).is_err(),
+            "--http-bind means nothing without --http-port"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_http_address_off_the_interface_is_refused() {
+        let loopback = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let on_it: IpAddr = "127.0.0.1".parse().unwrap();
+        let elsewhere: IpAddr = "192.0.2.1".parse().unwrap();
+        let wildcard: IpAddr = "0.0.0.0".parse().unwrap();
+
+        assert!(check_http_bind(Some(loopback), Some(on_it)).is_ok());
+        assert!(check_http_bind(Some(loopback), Some(wildcard)).is_ok());
+        let error =
+            check_http_bind(Some(loopback), Some(elsewhere)).expect_err("off the interface");
+        assert!(error.to_string().contains("192.0.2.1"), "{error}");
+
+        // Nothing to check without both.
+        assert!(check_http_bind(None, Some(elsewhere)).is_ok());
+        assert!(check_http_bind(Some(loopback), None).is_ok());
     }
 
     #[test]
