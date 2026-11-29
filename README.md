@@ -192,6 +192,7 @@ hosts and VPN setups need. Embedders can enforce that with
 | Key                      | Action                           |
 |--------------------------|----------------------------------|
 | `q` / `Esc`              | Open quit confirmation dialog    |
+| `Ctrl+C`                 | Quit straight away               |
 | `Tab`                    | Cycle focus between panels       |
 | `Up` / `Down`            | Scroll the focused panel         |
 | `Left` / `Right` / `Tab` | Toggle Yes/No in quit dialog     |

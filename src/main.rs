@@ -5,12 +5,14 @@ use std::fs::OpenOptions;
 use std::io::{self, BufWriter};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{ArgAction, Parser};
 use crossterm::ExecutableCommand;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -242,8 +244,10 @@ async fn main() -> Result<()> {
     });
 
     // ---------- TUI setup ----------
-    enable_raw_mode()?;
-    io::stdout().execute(EnterAlternateScreen)?;
+    // Listen first: once raw mode is on, a signal left to its default action
+    // would end the process with the terminal still in raw mode.
+    let terminate = listen_for_termination();
+    let terminal_guard = TerminalGuard::take()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
@@ -258,15 +262,21 @@ async fn main() -> Result<()> {
     app.online = true;
     app.push_log("Starting tftp-rs...".into());
 
-    let result = run_tui(&mut terminal, &mut app, &mut ev_rx, &server_handle).await;
+    let result = run_tui(
+        &mut terminal,
+        &mut app,
+        &mut ev_rx,
+        &server_handle,
+        &terminate,
+    )
+    .await;
 
     // Log shutdown before cleanup.
     app.push_log("Shutting down...".into());
 
     // ---------- Cleanup ----------
     let _ = shutdown_tx.send(true);
-    disable_raw_mode()?;
-    io::stdout().execute(LeaveAlternateScreen)?;
+    drop(terminal_guard);
 
     // Give the servers a moment to shut down cleanly. One deadline covers
     // both: graceful HTTP shutdown waits for downloads in progress, and
@@ -293,8 +303,14 @@ async fn run_tui(
     app: &mut App,
     ev_rx: &mut mpsc::UnboundedReceiver<ServerEvent>,
     server_handle: &tokio::task::JoinHandle<()>,
+    terminate: &AtomicBool,
 ) -> Result<()> {
     loop {
+        if terminate.load(Ordering::Relaxed) {
+            app.push_log("Stop requested by signal".into());
+            return Ok(());
+        }
+
         // Draw.
         terminal.draw(|f| ui::draw(f, app))?;
 
@@ -317,6 +333,12 @@ async fn run_tui(
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
+            // Raw mode turns Ctrl+C into an ordinary key instead of SIGINT,
+            // so it has to be handled here to work as it does everywhere
+            // else: quit straight away, dialog or not.
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return Ok(());
+            }
             if app.show_quit_dialog {
                 match key.code {
                     KeyCode::Char('y') | KeyCode::Char('Y') => return Ok(()),
@@ -349,6 +371,144 @@ async fn run_tui(
             }
         }
     }
+}
+
+/// The terminal in raw mode on the alternate screen, put back as it was when
+/// this is dropped.
+///
+/// Dropping covers every way out of `main` once the dashboard has the
+/// terminal: an early return on an error as much as the normal exit.
+/// Without it, a failure after raw mode is on leaves the shell unusable
+/// until the user types `reset` blind.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn take() -> Result<Self> {
+        install_panic_hook();
+        enable_raw_mode()?;
+        // From here on, the guard puts back whatever was changed.
+        let guard = Self;
+        io::stdout().execute(EnterAlternateScreen)?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// Leave raw mode and the alternate screen. Safe to call more than once.
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = io::stdout().execute(LeaveAlternateScreen);
+}
+
+/// Restore the terminal before a panic in the dashboard is reported.
+///
+/// The panic message is printed before the stack unwinds, so dropping
+/// [`TerminalGuard`] would come too late: the message would go to the
+/// alternate screen and vanish with it, and the shell would be left in raw
+/// mode by a panic that aborts.
+///
+/// Only a panic on this thread, the one the dashboard runs on, does it. The
+/// servers run on the runtime's worker threads, and a panic in a transfer is
+/// caught there and reported as a failed transfer while the dashboard keeps
+/// running. Restoring the terminal for one of those would drop the running
+/// dashboard out of raw mode.
+fn install_panic_hook() {
+    let dashboard = std::thread::current().id();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == dashboard {
+            restore_terminal();
+        }
+        previous(info);
+    }));
+}
+
+/// A flag that is set once the process is asked to stop from outside the
+/// dashboard: SIGTERM, SIGHUP or SIGINT on Unix, and Ctrl+C, Ctrl+Break or
+/// closing the console window on Windows.
+///
+/// Left to their default action, these end the process on the spot, with
+/// the terminal still in raw mode and the servers stopped mid-transfer. With
+/// the flag, the dashboard loop sees it within one poll and shuts down the
+/// same way as when the user quits.
+///
+/// The handlers are in place by the time this returns, so there is no
+/// window in which one of these signals still ends the process outright.
+///
+/// Once installed they stay for the life of the process, so a second signal
+/// is the way out when the first one is not acted on, say because the
+/// dashboard is stuck writing to a stalled terminal: it puts the terminal
+/// back and exits on the spot.
+fn listen_for_termination() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let set = Arc::clone(&flag);
+    tokio::spawn(termination_signals(move || {
+        if set.swap(true, Ordering::Relaxed) {
+            restore_terminal();
+            eprintln!("tftp-rs: stopped by a second signal before shutting down cleanly");
+            std::process::exit(1);
+        }
+    }));
+    flag
+}
+
+/// Start listening for the signals [`listen_for_termination`] covers, and
+/// return a future that calls `on_signal` each time one arrives. A signal
+/// that cannot be listened for keeps its default action.
+#[cfg(unix)]
+fn termination_signals(
+    mut on_signal: impl FnMut() + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate()).ok();
+    let mut hangup = signal(SignalKind::hangup()).ok();
+    let mut interrupt = signal(SignalKind::interrupt()).ok();
+    async move {
+        loop {
+            tokio::select! {
+                Some(()) = async { terminate.as_mut()?.recv().await } => {}
+                Some(()) = async { hangup.as_mut()?.recv().await } => {}
+                Some(()) = async { interrupt.as_mut()?.recv().await } => {}
+                else => std::future::pending().await,
+            }
+            on_signal();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn termination_signals(
+    mut on_signal: impl FnMut() + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+
+    let mut interrupt = ctrl_c().ok();
+    let mut brk = ctrl_break().ok();
+    let mut close = ctrl_close().ok();
+    async move {
+        loop {
+            tokio::select! {
+                Some(()) = async { interrupt.as_mut()?.recv().await } => {}
+                Some(()) = async { brk.as_mut()?.recv().await } => {}
+                Some(()) = async { close.as_mut()?.recv().await } => {}
+                else => std::future::pending().await,
+            }
+            on_signal();
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn termination_signals(
+    _on_signal: impl FnMut() + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static {
+    std::future::pending()
 }
 
 fn handle_server_event(app: &mut App, ev: ServerEvent) {
@@ -396,6 +556,26 @@ mod tests {
         let mut argv = vec!["tftp-rs"];
         argv.extend_from_slice(args);
         server_config(&Cli::try_parse_from(argv).expect("arguments"))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_termination_signal_sets_the_stop_flag() {
+        let flag = listen_for_termination();
+        assert!(!flag.load(Ordering::Relaxed));
+
+        // SIGHUP: the one of the three nothing else in a test run sends.
+        // The handler is already in place, so this cannot kill the process.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGHUP) }, 0);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !flag.load(Ordering::Relaxed) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the flag was never set"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[test]
