@@ -251,6 +251,8 @@ src/
                        (RFC 1350, 2347, 2348, 2349, 7440)
   server.rs            Async TFTP server (tokio), RRQ + WRQ handlers,
                        option negotiation, windowed transfer, ServerConfig
+  handler.rs           Handler trait for pluggable storage, and FsHandler
+                       serving one directory
   http_server.rs       Optional HTTP file server (axum)
   ui.rs                TUI dashboard (ratatui + crossterm)
 tests/
@@ -259,6 +261,7 @@ tests/
   library_api.rs       Library-facing tests: bind address and interface
                        handling, option negotiation, retransmission budgets,
                        and the error replies a client is owed
+  handler.rs           Serving from a custom Handler instead of a directory
 ```
 
 ### Protocol Implementation

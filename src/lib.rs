@@ -5,10 +5,11 @@
 //! [tokio](https://docs.rs/tokio): RFC 1350, the option extension
 //! (RFC 2347), and the blksize (RFC 2348), timeout and tsize (RFC 2349) and
 //! windowsize (RFC 7440) options. It serves downloads (RRQ) and uploads
-//! (WRQ) from one directory and its subdirectories, in octet and netascii
-//! mode. RFC 1350's obsolete mail mode is accepted and handled as octet.
+//! (WRQ), in octet and netascii mode. RFC 1350's obsolete mail mode is
+//! accepted and handled as octet. Files come from one directory and its
+//! subdirectories, or from any source you plug in.
 //!
-//! Everything lives in [`server`]:
+//! The server itself lives in [`server`]:
 //!
 //! - [`run`](server::run) serves on one local address, and
 //!   [`run_on_interface`](server::run_on_interface) also pins every socket to
@@ -18,6 +19,14 @@
 //!   limits on concurrent transfers and upload size.
 //! - [`ServerEvent`](server::ServerEvent) reports log lines and transfer
 //!   progress, for callers that want to show them.
+//! - [`run_with_handler`](server::run_with_handler) and
+//!   [`run_on_interface_with_handler`](server::run_on_interface_with_handler)
+//!   serve from a [`Handler`](handler::Handler) of your own.
+//!
+//! [`handler`] defines where the bytes come from:
+//! [`Handler`](handler::Handler) to serve from a database, an object store or
+//! content generated per request, and [`FsHandler`](handler::FsHandler) for
+//! the directory [`run`](server::run) serves.
 //!
 //! # Quick start
 //!
@@ -85,17 +94,23 @@
 //! Limit who can reach it with the bind address, the interface and a
 //! firewall.
 //!
-//! What the server does enforce: every requested path stays inside the
-//! served directory ([`sanitize_path`](server::sanitize_path)), an upload is
-//! written under a staging name
-//! ([`is_upload_staging_name`](server::is_upload_staging_name)) and appears
-//! under its own name only once it is complete, and the limits in
+//! What the server does enforce: the limits in
 //! [`ServerConfig`](server::ServerConfig) bound what clients can make it hold
 //! open or write. Upload size is unlimited by default: set
 //! [`max_upload_bytes`](server::ServerConfig::max_upload_bytes) to cap it.
+//!
+//! When serving a directory ([`FsHandler`](handler::FsHandler), and so
+//! [`run`](server::run) and [`run_on_interface`](server::run_on_interface)),
+//! every requested path also stays inside it
+//! ([`sanitize_path`](server::sanitize_path)), and an upload is written under
+//! a staging name ([`is_upload_staging_name`](server::is_upload_staging_name))
+//! and appears under its own name only once it is complete. A
+//! [`Handler`](handler::Handler) of your own receives filenames exactly as
+//! clients sent them, and decides for itself what they may refer to.
 
 #![warn(missing_docs)]
 
+pub mod handler;
 pub mod server;
 
 mod tftp_protocol;

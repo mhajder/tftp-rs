@@ -4,6 +4,10 @@
 //! network interface, and tune it with [`ServerConfig`]. While it runs it
 //! sends [`ServerEvent`]s describing what it is doing.
 //!
+//! [`run`] and [`run_on_interface`] serve one directory. To serve files from
+//! anywhere else, implement [`Handler`] and use
+//! [`run_with_handler`] or [`run_on_interface_with_handler`].
+//!
 //! The other functions help a host application check its setup before
 //! starting the server ([`validate_bind_addr`], [`validate_interface`],
 //! [`probe_bind`]), run companion services the same way
@@ -22,11 +26,12 @@ use std::time::Instant;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::Context;
 use anyhow::{Result, anyhow};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout, timeout_at};
 
+use crate::handler::{FsHandler, Handler, HandlerError, ReadRequest, Upload, WriteRequest};
 use crate::tftp_protocol::{
     BLOCK_SIZE, DEFAULT_WINDOWSIZE, MAX_BLKSIZE, MAX_TIMEOUT, MIN_BLKSIZE, MIN_TIMEOUT,
     NetasciiDecoder, NetasciiEncoder, Packet, encode_data,
@@ -95,7 +100,9 @@ pub struct ServerConfig {
     /// Maximum allowed window size (RFC 7440). 0 or 1 disables windowing.
     pub max_window_size: u16,
     /// Whether to allow file overwrites on WRQ. When false, WRQ for
-    /// existing files returns an error.
+    /// existing files returns an error. A custom [`Handler`] receives this
+    /// in [`WriteRequest::allow_overwrite`] and is responsible for applying
+    /// it; [`FsHandler`] does.
     pub allow_overwrite: bool,
     /// Maximum retransmission attempts before giving up.
     pub max_retries: u32,
@@ -115,9 +122,9 @@ pub struct ServerConfig {
     ///
     /// Defaults to no limit: this server exists to hand out firmware and
     /// configuration, and a ceiling low enough to be worth having for one
-    /// deployment would cut off ordinary uploads in another. Set it where the
-    /// served directory shares a filesystem with something that must not run
-    /// out of space.
+    /// deployment would cut off ordinary uploads in another. Set it where
+    /// uploads land on storage shared with something that must not run out
+    /// of space: the served directory's filesystem, or a handler's backend.
     pub max_upload_bytes: u64,
 }
 
@@ -140,7 +147,8 @@ impl Default for ServerConfig {
 impl ServerConfig {
     /// Check the settings for values no transfer could work with.
     ///
-    /// [`run`] and [`run_on_interface`] call this before binding anything.
+    /// [`run`], [`run_on_interface`], [`run_with_handler`] and
+    /// [`run_on_interface_with_handler`] call this before binding anything.
     /// A `timeout_ms` of 0 makes every wait for a reply expire at once, so a
     /// transfer spends all its retries in microseconds and fails on any real
     /// network. RFC 2348 puts the smallest block size at 8 bytes.
@@ -249,12 +257,12 @@ fn resolve_interface_index(_name: &str) -> Result<NonZeroU32> {
 
 /// Groups the per-transfer "infrastructure" parameters passed to RRQ/WRQ
 /// handlers, keeping the argument count within the linter threshold.
-struct TransferContext {
+struct TransferContext<H> {
     id: u64,
     peer: SocketAddr,
     local_addr: SocketAddr,
     interface: Option<InterfaceBinding>,
-    dir: Arc<PathBuf>,
+    handler: Arc<H>,
     tx: mpsc::UnboundedSender<ServerEvent>,
     config: Arc<ServerConfig>,
 }
@@ -545,23 +553,25 @@ pub struct TransferInfo {
     pub id: u64,
     /// The client's address and port.
     pub peer: SocketAddr,
-    /// The file name as the client sent it, relative to the served directory.
+    /// The file name as the client sent it: relative to the served directory,
+    /// or whatever a custom [`Handler`] makes of it.
     ///
     /// Kept verbatim, control characters included. Pass it through
     /// [`single_line`] before writing it to a log or a terminal.
     pub filename: String,
     /// Whether the client is downloading or uploading.
     pub kind: TransferKind,
-    /// Size of the transfer in bytes: the file size for a download, and for
-    /// an upload the size the client declared with the `tsize` option, or 0
-    /// if it declared none.
+    /// Size of the transfer in bytes: for a download the file size, or 0 if
+    /// the [`Handler`] gave none, and for an upload the size the client
+    /// declared with the `tsize` option, or 0 if it declared none.
     pub total_bytes: u64,
     /// Bytes transferred so far. Always 0 here;
     /// [`ServerEvent::TransferProgress`] carries the running count.
     pub transferred: u64,
     /// When the transfer started.
     pub started: Instant,
-    /// Whether `total_bytes` is meaningful: always for a download, and for an
+    /// Whether `total_bytes` is meaningful: for a download whenever the
+    /// [`Handler`] gave a size, which [`FsHandler`] always does, and for an
     /// upload only when the client declared a nonzero size. A declared size of
     /// 0, or one that is not a number, counts as none.
     pub size_known: bool,
@@ -619,8 +629,9 @@ pub enum ServerEvent {
         /// netascii download counts the encoded bytes it sends, and an upload
         /// can carry more than the client declared with `tsize`.
         transferred: u64,
-        /// As in [`TransferInfo::total_bytes`], except that an upload with no
-        /// declared size reports `transferred` here.
+        /// As in [`TransferInfo::total_bytes`], except that a transfer of
+        /// unknown size (an upload with no declared size, or a download the
+        /// handler gave no size for) reports `transferred` here.
         total_bytes: u64,
     },
     /// A transfer finished successfully. Carries its id.
@@ -867,7 +878,65 @@ pub async fn run(
     shutdown: tokio::sync::watch::Receiver<bool>,
     config: ServerConfig,
 ) -> Result<()> {
-    run_inner(bind_addr, None, dir, tx, shutdown, config).await
+    run_inner(bind_addr, None, FsHandler::new(dir), tx, shutdown, config).await
+}
+
+/// Run the TFTP server on one local address, serving files from `handler`.
+///
+/// The same as [`run`], except that downloads are read from and uploads
+/// written to whatever `handler` provides instead of one directory: a
+/// database, an object store, content generated per request.
+/// [`run`] is this with an [`FsHandler`].
+///
+/// [`ServerConfig::enable_read`] and [`ServerConfig::enable_write`] are
+/// enforced before the handler is asked. So is
+/// [`ServerConfig::max_upload_bytes`] for an upload that declares its size
+/// with `tsize`; one that does not is cut off once it grows past the limit,
+/// by which point the handler's writer has received the blocks before it.
+/// [`ServerConfig::allow_overwrite`] is passed to it in
+/// [`WriteRequest::allow_overwrite`], for the handler to apply.
+///
+/// # Security
+///
+/// The handler receives every filename exactly as the client sent it. It is
+/// up to the handler to decide what a name may refer to: see
+/// [`sanitize_path`] for the check [`FsHandler`] applies.
+///
+/// # Errors
+///
+/// As for [`run`].
+///
+/// # Example
+///
+/// See [`handler`](crate::handler) for a handler that serves from memory.
+///
+/// ```no_run
+/// use tftp_rs::handler::FsHandler;
+/// use tftp_rs::server::{run_with_handler, ServerConfig};
+/// use tokio::sync::{mpsc, watch};
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let (events, _) = mpsc::unbounded_channel();
+/// let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+/// run_with_handler(
+///     "192.0.2.1:69".parse()?,
+///     FsHandler::new("/srv/tftp"),
+///     events,
+///     shutdown_rx,
+///     ServerConfig::default(),
+/// )
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn run_with_handler<H: Handler>(
+    bind_addr: SocketAddr,
+    handler: H,
+    tx: mpsc::UnboundedSender<ServerEvent>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    config: ServerConfig,
+) -> Result<()> {
+    run_inner(bind_addr, None, handler, tx, shutdown, config).await
 }
 
 /// Check that a named network interface exists and can be bound on this
@@ -962,14 +1031,39 @@ pub async fn run_on_interface(
     shutdown: tokio::sync::watch::Receiver<bool>,
     config: ServerConfig,
 ) -> Result<()> {
-    let interface = InterfaceBinding::from_name(interface_name)?;
-    run_inner(bind_addr, Some(interface), dir, tx, shutdown, config).await
+    run_on_interface_with_handler(
+        bind_addr,
+        interface_name,
+        FsHandler::new(dir),
+        tx,
+        shutdown,
+        config,
+    )
+    .await
 }
 
-async fn run_inner(
+/// Run the TFTP server on one local address and one named network interface,
+/// serving files from `handler`.
+///
+/// [`run_on_interface`] with a [`Handler`] of your own, as
+/// [`run_with_handler`] is to [`run`]. Everything said there about the
+/// interface binding, and in [`run_with_handler`] about the handler, applies.
+pub async fn run_on_interface_with_handler<H: Handler>(
+    bind_addr: SocketAddr,
+    interface_name: &str,
+    handler: H,
+    tx: mpsc::UnboundedSender<ServerEvent>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    config: ServerConfig,
+) -> Result<()> {
+    let interface = InterfaceBinding::from_name(interface_name)?;
+    run_inner(bind_addr, Some(interface), handler, tx, shutdown, config).await
+}
+
+async fn run_inner<H: Handler>(
     bind_addr: SocketAddr,
     interface: Option<InterfaceBinding>,
-    dir: PathBuf,
+    handler: H,
     tx: mpsc::UnboundedSender<ServerEvent>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     config: ServerConfig,
@@ -1001,7 +1095,7 @@ async fn run_inner(
         config.timeout_ms
     )));
 
-    let dir = Arc::new(dir);
+    let handler = Arc::new(handler);
     let config = Arc::new(config);
     // Larger than any UDP payload. Windows reports a datagram that does not
     // fit the buffer as an error instead of truncating it, and a request has
@@ -1121,7 +1215,7 @@ async fn run_inner(
                     peer,
                     local_addr,
                     interface: interface.clone(),
-                    dir: Arc::clone(&dir),
+                    handler: Arc::clone(&handler),
                     tx: tx.clone(),
                     config: Arc::clone(&config),
                 };
@@ -1169,6 +1263,60 @@ where
     tokio::spawn(handler)
         .await
         .unwrap_or_else(|e| Err(anyhow!("internal error: {e}")))
+}
+
+/// What the client is told when handler code panics: TFTP error 0, which
+/// RFC 1350 defines as "not defined, see error message".
+const PANIC_REPLY: (u16, &str) = (0, "Internal error");
+
+/// Run `future`, turning a panic while it is polled into an error.
+///
+/// Handler code runs inside a transfer: [`Handler`] methods, the reader and
+/// writer they return, and [`Upload::commit`]. Caught only at the task
+/// boundary, by [`run_catching_panics`], a panic there would end the transfer
+/// without a word to the client, which would retransmit until its own
+/// timeout, and a request it retransmits would start a new transfer that
+/// panics again. Caught here, the transfer can still send an ERROR on the
+/// socket the client is listening to.
+///
+/// The future is dropped after a panic and never polled again. Only what it
+/// owns goes with it: a reader or writer it borrowed is still dropped
+/// afterwards, and a handler's shared state stays in use by other transfers,
+/// in whatever condition the panic left it.
+///
+/// Only the polling is guarded. A [`Handler`] method or [`Upload::commit`]
+/// may do work before returning its future, so call it inside an `async`
+/// block passed here, not as the argument itself.
+async fn catch_panic<F: std::future::Future>(future: F) -> Result<F::Output> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(move |cx| {
+        let polled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| future.as_mut().poll(cx)));
+        match polled {
+            Ok(std::task::Poll::Ready(output)) => std::task::Poll::Ready(Ok(output)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                std::task::Poll::Ready(Err(anyhow!("handler panicked: {message}")))
+            }
+        }
+    })
+    .await
+}
+
+/// A [`Handler::read`] or [`Handler::write`] result, as [`catch_panic`]
+/// returns it, turned into what to tell the client if it failed.
+fn request_outcome<T>(
+    caught: Result<std::result::Result<T, HandlerError>>,
+) -> std::result::Result<T, RequestFailure> {
+    match caught {
+        Ok(result) => result.map_err(RequestFailure::from),
+        Err(panic) => Err(RequestFailure::new(PANIC_REPLY.0, PANIC_REPLY.1, panic)),
+    }
 }
 
 /// A peer's entry in the set of transfers in progress, released on drop.
@@ -1255,69 +1403,6 @@ fn is_in_closing_window(block_num: u16, last_block_num: u16, windowsize: u16) ->
     (0..span).any(|back| block_num == last_block_num.wrapping_sub(back))
 }
 
-/// Where an upload is staged before it is promoted to its final name.
-///
-/// The transfer id is part of the name so that two clients uploading the same
-/// filename at once cannot interleave their writes into one file, and so that
-/// a `.part` left behind by a killed server never blocks that filename again.
-fn part_path(path: &Path, id: u64) -> PathBuf {
-    let mut staged = path.as_os_str().to_owned();
-    staged.push(format!(".{id}.part"));
-    PathBuf::from(staged)
-}
-
-/// An upload's staging file, removed when this is dropped.
-///
-/// The upload handler holds it, because only the handler knows the path it
-/// actually created. Working the path out again afterwards from the filename
-/// can give a different answer, for instance once a symlink has appeared at
-/// the target, and would leave the staging file behind. Dropping covers every
-/// way out of the handler, an early return as much as a panic.
-///
-/// Once the upload has been renamed into place the guard is disarmed with
-/// [`StagingFile::promoted`]. The staging name is free again from then on,
-/// and whatever appears under it is no longer this transfer's to remove.
-struct StagingFile {
-    path: PathBuf,
-    promoted: bool,
-}
-
-impl StagingFile {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            promoted: false,
-        }
-    }
-
-    fn promoted(&mut self) {
-        self.promoted = true;
-    }
-}
-
-impl Drop for StagingFile {
-    fn drop(&mut self) {
-        if !self.promoted {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// The TFTP error a failed file operation is reported to the client as.
-fn file_error_reply(error: &std::io::Error) -> (u16, &'static str) {
-    let out_of_space = matches!(
-        error.kind(),
-        std::io::ErrorKind::StorageFull
-            | std::io::ErrorKind::QuotaExceeded
-            | std::io::ErrorKind::FileTooLarge
-    );
-    if out_of_space {
-        (3, "Disk full or allocation exceeded")
-    } else {
-        (2, "Access violation")
-    }
-}
-
 /// Whether `name` is the staging file of an upload still in progress: the
 /// target name, a transfer id, and `.part`, as in `fw.bin.7.part`.
 ///
@@ -1353,12 +1438,6 @@ pub fn is_upload_staging_name(name: &str) -> bool {
     !target.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Whether `path` names an upload's staging file. See [`is_upload_staging_name`].
-fn is_staging_path(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| is_upload_staging_name(&name.to_string_lossy()))
-}
-
 /// A request that failed before the transfer started, carrying the TFTP error
 /// code the client should be told about.
 ///
@@ -1379,10 +1458,12 @@ impl RequestFailure {
             error,
         }
     }
+}
 
-    /// Error code 4, for a request the server will not act on at all.
-    fn illegal(error: anyhow::Error) -> Self {
-        Self::new(4, "Illegal TFTP operation", error)
+impl From<HandlerError> for RequestFailure {
+    fn from(error: HandlerError) -> Self {
+        let (code, message) = error.kind().reply();
+        Self::new(code, message, error.into_error())
     }
 }
 
@@ -1402,8 +1483,8 @@ async fn report_failure(
 // RRQ handler  (client downloads a file from us)
 // ---------------------------------------------------------------------------
 
-async fn handle_rrq(
-    ctx: TransferContext,
+async fn handle_rrq<H: Handler>(
+    ctx: TransferContext<H>,
     filename: &str,
     mode: &str,
     options: &HashMap<String, String>,
@@ -1413,68 +1494,26 @@ async fn handle_rrq(
         peer,
         local_addr,
         interface,
-        dir,
+        handler,
         tx,
         config,
     } = ctx;
     let config = config.as_ref();
 
-    let opened = async {
-        let path = resolve_request_path(&dir, filename)
-            .await
-            .map_err(RequestFailure::illegal)?;
-        // Half of an upload still being written, or one about to be thrown
-        // away. Not a file, whatever it holds right now.
-        if is_staging_path(&path) {
-            return Err(RequestFailure::new(
-                1,
-                "File not found",
-                anyhow!("upload in progress: {}", path.display()),
-            ));
-        }
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => RequestFailure::new(
-                    1,
-                    "File not found",
-                    anyhow!("file not found: {}", path.display()),
-                ),
-                std::io::ErrorKind::PermissionDenied => RequestFailure::new(
-                    2,
-                    "Access violation",
-                    anyhow!("permission denied: {}", path.display()),
-                ),
-                _ => RequestFailure::new(
-                    2,
-                    "Access violation",
-                    anyhow!("cannot read {}: {e}", path.display()),
-                ),
-            })?;
-        // A directory has metadata like any other entry, and opening one
-        // succeeds. The first read is what fails, by which point the request
-        // has been accepted and there is no longer anywhere to report it: the
-        // client is left retransmitting into silence until its own timeout.
-        // The same goes for a device node or a socket. Only a regular file can
-        // be streamed as blocks.
-        if !metadata.is_file() {
-            return Err(RequestFailure::new(
-                1,
-                "File not found",
-                anyhow!("not a regular file: {}", path.display()),
-            ));
-        }
-        Ok::<_, RequestFailure>((path, metadata))
-    }
-    .await;
-
-    let (path, metadata) = match opened {
-        Ok(opened) => opened,
-        Err(failure) => {
-            return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
-        }
+    let request = ReadRequest {
+        id,
+        peer,
+        filename,
+        mode,
     };
-    let total_bytes = metadata.len();
+    let (mut reader, size) =
+        match request_outcome(catch_panic(async { handler.read(request).await }).await) {
+            Ok(opened) => opened,
+            Err(failure) => {
+                return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
+            }
+        };
+    let total_bytes = size.unwrap_or(0);
 
     let is_netascii = mode == "netascii";
 
@@ -1496,11 +1535,17 @@ async fn handle_rrq(
     // mean reading every byte twice for an option that is only advisory, so the
     // option is left unacknowledged instead. RFC 2347 has the client carry on
     // without it.
+    //
+    // A handler that cannot tell the size in advance leaves it unacknowledged
+    // for the same reason.
     if oack_options.contains_key("tsize") {
-        if is_netascii {
-            oack_options.remove("tsize");
-        } else {
-            oack_options.insert("tsize".to_string(), total_bytes.to_string());
+        match size {
+            Some(size) if !is_netascii => {
+                oack_options.insert("tsize".to_string(), size.to_string());
+            }
+            _ => {
+                oack_options.remove("tsize");
+            }
         }
     }
 
@@ -1512,8 +1557,12 @@ async fn handle_rrq(
         is_netascii,
     );
 
+    let size_description = match size {
+        Some(size) => format!("{size} bytes"),
+        None => "size unknown".to_string(),
+    };
     let _ = tx.send(log_event(format!(
-        "{peer}: RRQ \"{filename}\" ({total_bytes} bytes){detail_str}"
+        "{peer}: RRQ \"{filename}\" ({size_description}){detail_str}"
     )));
     let _ = tx.send(ServerEvent::TransferStarted(TransferInfo {
         id,
@@ -1523,7 +1572,7 @@ async fn handle_rrq(
         total_bytes,
         transferred: 0,
         started: Instant::now(),
-        size_known: true,
+        size_known: size.is_some(),
     }));
 
     // Bind an ephemeral socket for this transfer with appropriately sized buffers.
@@ -1576,18 +1625,9 @@ async fn handle_rrq(
         }
     }
 
-    // Stream the file.
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(file) => file,
-        Err(e) => {
-            // The client has already exchanged packets with this socket, so
-            // the error has to come from it. RFC 1350 has the client discard
-            // anything from an unknown transfer id, and a reply from a fresh
-            // socket would be ignored and leave it waiting.
-            send_transfer_error(&sock, 2, "Access violation").await;
-            return Err(anyhow!("cannot open {}: {e}", path.display()));
-        }
-    };
+    // What progress is measured against: the size when the handler gave
+    // one, otherwise everything so far.
+    let report_total = |transferred: u64| size.unwrap_or(transferred);
     let mut block_buf = vec![0u8; blksize];
     let mut block_num: u16 = 1;
     let mut transferred: u64 = 0;
@@ -1611,8 +1651,18 @@ async fn handle_rrq(
 
             // Fill the window.
             for _ in 0..windowsize {
-                let payload =
-                    read_next_block(&mut file, &mut block_buf, blksize, &mut encoder).await?;
+                let payload = loaded(
+                    &sock,
+                    filename,
+                    catch_panic(read_next_block(
+                        &mut reader,
+                        &mut block_buf,
+                        blksize,
+                        &mut encoder,
+                    ))
+                    .await,
+                )
+                .await?;
                 let is_last = payload.len() < blksize && !has_encoder_overflow(&encoder);
                 window.push((block_num, payload));
                 if is_last {
@@ -1724,7 +1774,7 @@ async fn handle_rrq(
             let _ = tx.send(ServerEvent::TransferProgress {
                 id,
                 transferred,
-                total_bytes,
+                total_bytes: report_total(transferred),
             });
 
             if last_block {
@@ -1737,7 +1787,18 @@ async fn handle_rrq(
     } else {
         // --- Classic single-block transfer ---
         loop {
-            let payload = read_next_block(&mut file, &mut block_buf, blksize, &mut encoder).await?;
+            let payload = loaded(
+                &sock,
+                filename,
+                catch_panic(read_next_block(
+                    &mut reader,
+                    &mut block_buf,
+                    blksize,
+                    &mut encoder,
+                ))
+                .await,
+            )
+            .await?;
             let is_last = payload.len() < blksize && !has_encoder_overflow(&encoder);
 
             let pkt_bytes = encode_data(block_num, &payload);
@@ -1779,7 +1840,7 @@ async fn handle_rrq(
             let _ = tx.send(ServerEvent::TransferProgress {
                 id,
                 transferred,
-                total_bytes,
+                total_bytes: report_total(transferred),
             });
 
             if is_last {
@@ -1796,13 +1857,14 @@ async fn handle_rrq(
     Ok(())
 }
 
-/// Read the next block from a file, applying netascii encoding if needed.
-async fn read_next_block(
-    file: &mut tokio::fs::File,
+/// Read the next block from a download's source, applying netascii encoding
+/// if needed.
+async fn read_next_block<R: AsyncRead + Unpin>(
+    file: &mut R,
     buf: &mut [u8],
     blksize: usize,
     encoder: &mut Option<NetasciiEncoder>,
-) -> Result<Vec<u8>> {
+) -> std::io::Result<Vec<u8>> {
     if let Some(enc) = encoder {
         // If there's overflow from a previous encode, drain it first.
         if enc.has_overflow() {
@@ -1840,7 +1902,7 @@ async fn read_next_block(
 /// `read` is not enough: a pipe, a character device, or a file being written
 /// concurrently can return fewer bytes than asked for with more still to
 /// come, and the transfer would be truncated and reported complete.
-async fn fill_buffer(file: &mut tokio::fs::File, buf: &mut [u8]) -> Result<usize> {
+async fn fill_buffer<R: AsyncRead + Unpin>(file: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         let read = file.read(&mut buf[filled..]).await?;
@@ -1886,8 +1948,8 @@ fn is_in_window(bn: u16, window: &[(u16, Vec<u8>)]) -> bool {
 // WRQ handler  (client uploads a file to us)
 // ---------------------------------------------------------------------------
 
-async fn handle_wrq(
-    ctx: TransferContext,
+async fn handle_wrq<H: Handler>(
+    ctx: TransferContext<H>,
     filename: &str,
     mode: &str,
     options: &HashMap<String, String>,
@@ -1897,62 +1959,11 @@ async fn handle_wrq(
         peer,
         local_addr,
         interface,
-        dir,
+        handler,
         tx,
         config,
     } = ctx;
     let config = config.as_ref();
-    let path = match resolve_request_path(&dir, filename).await {
-        Ok(path) => path,
-        Err(e) => {
-            let failure = RequestFailure::illegal(e);
-            return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
-        }
-    };
-
-    // A staging name belongs to the upload that created it. Transfer ids are
-    // handed out in sequence, so the name of another client's upload in
-    // progress is easy to guess. Written to, it would have that upload
-    // promote whatever this one sent and tell its client it succeeded, and an
-    // upload that later failed would delete what this one stored there.
-    if is_staging_path(&path) {
-        let failure = RequestFailure::new(
-            2,
-            "Access violation",
-            anyhow!("refusing to write over a staging name: {}", path.display()),
-        );
-        return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
-    }
-
-    // A directory, a device node or a socket cannot be replaced by the rename
-    // that promotes a finished upload. Left to be discovered at that point, the
-    // client has already sent the whole file and had every block acknowledged,
-    // so it is told the upload arrived and only the server ever learns it did
-    // not. The target has to be ruled out before the first acknowledgment.
-    if let Ok(metadata) = tokio::fs::metadata(&path).await
-        && !metadata.is_file()
-    {
-        let failure = RequestFailure::new(
-            2,
-            "Access violation",
-            anyhow!("not a regular file: {}", path.display()),
-        );
-        return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
-    }
-
-    // Overwrite protection.
-    if !config.allow_overwrite && path.exists() {
-        // Send error to client on a temporary socket.
-        send_error(
-            local_addr,
-            interface.as_ref(),
-            peer,
-            6,
-            "File already exists",
-        )
-        .await;
-        return Err(anyhow!("file already exists: {}", path.display()));
-    }
 
     let is_netascii = mode == "netascii";
 
@@ -2010,34 +2021,24 @@ async fn handle_wrq(
 
     // Everything that can refuse the upload has to happen before the first
     // acknowledgment. After it the client sends its data to the transfer
-    // socket, and an error from anywhere else is one it discards.
-    //
-    // Write to a temporary ".part" file so that incomplete uploads are
-    // never mistaken for valid files.  On success we rename to the real
-    // path; on failure the .part file is removed when `staging` drops.
-    let staged_at = part_path(&path, id);
-    let created = async {
-        // Ensure parent directories exist for subdirectory uploads.
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| (e, parent))?;
-        }
-        tokio::fs::File::create(&staged_at)
-            .await
-            .map_err(|e| (e, staged_at.as_path()))
-    }
-    .await;
-    let mut file = match created {
-        Ok(file) => file,
-        Err((e, at)) => {
-            let (code, message) = file_error_reply(&e);
-            let error = anyhow!("cannot create {}: {e}", at.display());
-            let failure = RequestFailure::new(code, message, error);
-            return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
-        }
+    // socket, and an error from anywhere else is one it discards. That
+    // includes the handler, which checks the name and prepares somewhere to
+    // write to.
+    let request = WriteRequest {
+        id,
+        peer,
+        filename,
+        mode,
+        size: (expected_size > 0).then_some(expected_size),
+        allow_overwrite: config.allow_overwrite,
     };
-    let mut staging = StagingFile::new(staged_at);
+    let mut writer =
+        match request_outcome(catch_panic(async { handler.write(request).await }).await) {
+            Ok(writer) => writer,
+            Err(failure) => {
+                return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
+            }
+        };
 
     let _ = tx.send(ServerEvent::TransferStarted(TransferInfo {
         id,
@@ -2094,8 +2095,6 @@ async fn handle_wrq(
             .to_bytes(),
         }
     };
-
-    let part_path = staging.path.clone();
 
     let mut transferred: u64 = 0;
     let mut expected_block: u16 = 1;
@@ -2229,7 +2228,12 @@ async fn handle_wrq(
                 } else {
                     data.clone()
                 };
-                stored(&sock, &path, file.write_all(&to_write).await).await?;
+                stored(
+                    &sock,
+                    filename,
+                    catch_panic(writer.write_all(&to_write)).await,
+                )
+                .await?;
                 transferred += to_write.len() as u64;
                 refuse_oversized_upload(&sock, transferred, config.max_upload_bytes).await?;
             }
@@ -2326,7 +2330,12 @@ async fn handle_wrq(
             };
 
             // Write directly to disk.
-            stored(&sock, &path, file.write_all(&to_write).await).await?;
+            stored(
+                &sock,
+                filename,
+                catch_panic(writer.write_all(&to_write)).await,
+            )
+            .await?;
             transferred += to_write.len() as u64;
             refuse_oversized_upload(&sock, transferred, config.max_upload_bytes).await?;
 
@@ -2356,7 +2365,7 @@ async fn handle_wrq(
     if let Some(ref mut dec) = decoder {
         let tail = dec.finish();
         if !tail.is_empty() {
-            stored(&sock, &path, file.write_all(&tail).await).await?;
+            stored(&sock, filename, catch_panic(writer.write_all(&tail)).await).await?;
             transferred += tail.len() as u64;
         }
     }
@@ -2367,42 +2376,18 @@ async fn handle_wrq(
     // that it stops listening. tokio's write_all hands the data to a
     // background write and returns, so a write that fails, on a full disk
     // for instance, only reports it here.
-    stored(&sock, &path, file.flush().await).await?;
-    drop(file);
-
-    // Atomically promote the completed .part file to its final name.
-    if config.allow_overwrite {
-        stored(&sock, &path, tokio::fs::rename(&part_path, &path).await).await?;
-        staging.promoted();
-    } else {
-        // rename() replaces the destination, which would silently overwrite a
-        // file that appeared while this upload was running. Linking fails if
-        // the destination exists, so the check and the create are one step.
-        // Both paths sit in the same directory, so the link cannot cross a
-        // filesystem boundary.
-        match tokio::fs::hard_link(&part_path, &path).await {
-            Ok(()) => {
-                // The upload is in place under its own name, and dropping
-                // the staging file now removes the other link to it.
-                drop(staging);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                send_transfer_error(&sock, 6, "File already exists").await;
-                return Err(anyhow!("file already exists: {}", path.display()));
-            }
-            Err(_) => {
-                // FAT, exFAT, many SMB mounts and some container volume
-                // drivers have no hard links. Refusing to promote there would
-                // make every upload fail on them, so fall back to a rename and
-                // accept that the existence check is no longer atomic.
-                if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                    send_transfer_error(&sock, 6, "File already exists").await;
-                    return Err(anyhow!("file already exists: {}", path.display()));
-                }
-                stored(&sock, &path, tokio::fs::rename(&part_path, &path).await).await?;
-                staging.promoted();
-            }
-        }
+    //
+    // Shutdown rather than flush: it flushes too, and a writer that finishes
+    // its output only when told the stream has ended, such as a compressor
+    // or a multipart upload, gets to write the rest before the commit.
+    stored(&sock, filename, catch_panic(writer.shutdown()).await).await?;
+    let committed = match catch_panic(async move { writer.commit().await }).await {
+        Ok(result) => result.map_err(|error| (error.kind().reply(), error.into_error())),
+        Err(panic) => Err((PANIC_REPLY, panic)),
+    };
+    if let Err(((code, message), error)) = committed {
+        send_transfer_error(&sock, code, message).await;
+        return Err(error);
     }
 
     let final_ack = Packet::ACK {
@@ -2467,19 +2452,57 @@ async fn send_transfer_error(sock: &UdpSocket, code: u16, message: &str) {
     let _ = send_resilient(sock, &error.to_bytes()).await;
 }
 
-/// Pass a file operation's result through, telling the client when it failed.
+/// Pass a write to an upload's destination through, telling the client when
+/// it failed or panicked.
 ///
 /// The error goes out on the transfer's own socket, for the same reason as in
 /// [`refuse_oversized_upload`].
-async fn stored<T>(sock: &UdpSocket, path: &Path, result: std::io::Result<T>) -> Result<T> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(e) => {
-            let (code, message) = file_error_reply(&e);
-            send_transfer_error(sock, code, message).await;
-            Err(anyhow!("cannot store {}: {e}", path.display()))
+async fn stored<T>(
+    sock: &UdpSocket,
+    filename: &str,
+    caught: Result<std::io::Result<T>>,
+) -> Result<T> {
+    reported(sock, "store", filename, caught).await
+}
+
+/// Pass a read from a download's source through, telling the client when it
+/// failed or panicked.
+///
+/// Without this a source that fails mid-transfer, such as a network-backed
+/// handler losing its connection, would end the transfer silently and leave
+/// the client retransmitting its ACK until its own timeout. The error goes out
+/// on the transfer's own socket, as in [`stored`].
+async fn loaded<T>(
+    sock: &UdpSocket,
+    filename: &str,
+    caught: Result<std::io::Result<T>>,
+) -> Result<T> {
+    reported(sock, "read", filename, caught).await
+}
+
+/// What [`stored`] and [`loaded`] share.
+async fn reported<T>(
+    sock: &UdpSocket,
+    action: &str,
+    filename: &str,
+    caught: Result<std::io::Result<T>>,
+) -> Result<T> {
+    let ((code, reply), error) = match caught {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(e)) => {
+            let error = anyhow!("cannot {action} \"{filename}\": {e}");
+            (HandlerError::from(e).kind().reply(), error)
         }
-    }
+        // Folded into one message rather than added as context: the event
+        // and the log line show only the outermost message, and the panic's
+        // own is the one worth seeing.
+        Err(panic) => (
+            PANIC_REPLY,
+            anyhow!("cannot {action} \"{filename}\": {panic:#}"),
+        ),
+    };
+    send_transfer_error(sock, code, reply).await;
+    Err(error)
 }
 
 /// Stop an upload that has grown past the configured ceiling.
@@ -2494,19 +2517,6 @@ async fn refuse_oversized_upload(sock: &UdpSocket, transferred: u64, limit: u64)
     }
     send_transfer_error(sock, 3, "Disk full or allocation exceeded").await;
     Err(anyhow!("upload exceeded the {limit} byte limit"))
-}
-
-/// [`sanitize_path`] on the blocking pool.
-///
-/// Resolving a path canonicalizes it and probes the filesystem, which can
-/// stall on a slow or network-mounted directory. Run on the async worker,
-/// that stall would hold up every transfer and the listener sharing it.
-async fn resolve_request_path(dir: &Arc<PathBuf>, filename: &str) -> Result<PathBuf> {
-    let dir = Arc::clone(dir);
-    let filename = filename.to_owned();
-    tokio::task::spawn_blocking(move || sanitize_path(&dir, &filename))
-        .await
-        .map_err(|e| anyhow!("path resolution did not complete: {e}"))?
 }
 
 /// Ensure the requested filename stays inside the served directory.
@@ -2706,8 +2716,7 @@ mod tests {
 
     #[test]
     fn staging_names_are_recognised() {
-        let staged = part_path(Path::new("fw.bin"), 17);
-        assert!(is_upload_staging_name(staged.to_str().unwrap()));
+        assert!(is_upload_staging_name("fw.bin.17.part"));
         assert!(is_upload_staging_name("x.1.part"));
         assert!(!is_upload_staging_name("notes.part"));
         assert!(!is_upload_staging_name(".1.part"));
