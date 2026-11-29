@@ -71,6 +71,41 @@ async fn download(
     }
 }
 
+/// Download with RFC 7440 windows: acknowledge only the last block of each
+/// window of `windowsize`, or the final short block.
+async fn download_windowed(
+    client: &UdpSocket,
+    server: SocketAddr,
+    request: &[u8],
+    blksize: usize,
+    windowsize: usize,
+) -> Vec<u8> {
+    client.send_to(request, server).await.expect("RRQ");
+    let (packet, from) = recv(client).await;
+    assert_eq!(opcode(&packet), 6, "expected an OACK");
+    client.send_to(&ack(0), from).await.expect("ACK 0");
+    let mut received = Vec::new();
+    let mut expected: u16 = 1;
+    let mut in_window = 0;
+    loop {
+        let (packet, from) = recv(client).await;
+        assert_eq!(opcode(&packet), 3, "expected DATA");
+        assert_eq!(block(&packet), expected, "block number");
+        let payload = &packet[4..];
+        received.extend_from_slice(payload);
+        in_window += 1;
+        let last = payload.len() < blksize;
+        if last || in_window == windowsize {
+            client.send_to(&ack(expected), from).await.expect("ACK");
+            in_window = 0;
+        }
+        if last {
+            return received;
+        }
+        expected = expected.wrapping_add(1);
+    }
+}
+
 /// Upload `content` in blocks of `blksize` to a transfer that has already
 /// been accepted at `transfer`, waiting for each ACK.
 async fn upload(client: &UdpSocket, transfer: SocketAddr, content: &[u8], blksize: usize) {
@@ -352,15 +387,26 @@ async fn block_numbers_roll_over_past_65535() {
     tokio::fs::write(dir.path().join("rollover.bin"), &content)
         .await
         .expect("test file");
-    let (server, shutdown, _task, _events) = start(dir.path(), ServerConfig::default()).await;
+    let windowsize = 64;
+    let config = ServerConfig {
+        max_window_size: windowsize as u16,
+        ..ServerConfig::default()
+    };
+    let (server, shutdown, _task, _events) = start(dir.path(), config).await;
 
+    // Windowed, so the 65537 blocks take about a thousand round trips
+    // rather than one each, and the wrap goes through the window
+    // bookkeeping, which is where block-number arithmetic is subtle.
     let client = client().await;
-    let received = download(
+    let received = download_windowed(
         &client,
         server,
-        &rrq_with_options("rollover.bin", &[("blksize", "8")]),
+        &rrq_with_options(
+            "rollover.bin",
+            &[("blksize", "8"), ("windowsize", &windowsize.to_string())],
+        ),
         blksize,
-        true,
+        windowsize,
     )
     .await;
     assert_eq!(received.len(), content.len());
