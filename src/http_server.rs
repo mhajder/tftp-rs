@@ -272,7 +272,12 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 fn content_type_for(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()) {
+    // Matched without regard to case: FAT media and many network devices
+    // name files in upper case, as in CONFIG.TXT.
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    match extension.as_deref() {
         Some("html" | "htm") => "text/html",
         Some("css") => "text/css",
         Some("js") => "application/javascript",
@@ -364,6 +369,30 @@ mod tests {
             request,
         )
         .await
+    }
+
+    #[test]
+    fn content_types_ignore_the_case_of_the_extension() {
+        assert_eq!(content_type_for(Path::new("CONFIG.TXT")), "text/plain");
+        assert_eq!(content_type_for(Path::new("Logo.Png")), "image/png");
+        assert_eq!(
+            content_type_for(Path::new("fw.bin")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            content_type_for(Path::new("README")),
+            "application/octet-stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_content_is_a_download_whatever_the_case_of_its_name() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(dir.path().join("PAGE.HTML"), b"<script></script>").expect("test file");
+
+        let response = get(dir.path(), "/PAGE.HTML").await;
+        assert_eq!(response.headers()["content-type"], "text/html");
+        assert_eq!(response.headers()["content-disposition"], "attachment");
     }
 
     #[tokio::test]
