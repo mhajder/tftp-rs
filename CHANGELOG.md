@@ -1,5 +1,62 @@
 # Changelog
 
+## [0.5.0](https://github.com/mhajder/tftp-rs/compare/v0.4.3...v0.5.0) (2026-11-29)
+
+
+### 🚀 Features
+
+* add --http-bind to give the HTTP server its own address ([141dcd9](https://github.com/mhajder/tftp-rs/commit/141dcd92658c81abc014b4b44490f0a7e845fa43))
+* cap the RFC 2349 timeout a client may ask for ([905ab83](https://github.com/mhajder/tftp-rs/commit/905ab83b19da445a795a02350e3a0e9e84e48b4b))
+* **http:** resume downloads with byte ranges ([a26b21f](https://github.com/mhajder/tftp-rs/commit/a26b21f79bfc380a594d78f9128891e2ba725fe4))
+* run without the dashboard when there is no terminal ([4c1b8ec](https://github.com/mhajder/tftp-rs/commit/4c1b8ec176f0235ff8e2a3d506ed1ff3bbd79dbe))
+* serve from a pluggable storage handler ([4d6834b](https://github.com/mhajder/tftp-rs/commit/4d6834b790c1c2cd3968aba3c5089a2f9a8cd8a1)), closes [#52](https://github.com/mhajder/tftp-rs/issues/52)
+* serve on a UDP socket the caller has already bound ([7ec634d](https://github.com/mhajder/tftp-rs/commit/7ec634de4fa9025bca7ad16a2a0a9b5c87848f8f))
+
+
+### 🐛 Bug Fixes
+
+* accept only plain path components in requested names ([6d3a821](https://github.com/mhajder/tftp-rs/commit/6d3a821649a04c98e140bae14103294efc4053c2))
+* count a trailing netascii CR against the upload limit ([b526c88](https://github.com/mhajder/tftp-rs/commit/b526c88216bd3418d2c1691b72ce820fe1268aec))
+* echo an upload's tsize only when it is a valid size ([129d01f](https://github.com/mhajder/tftp-rs/commit/129d01f8bc870ce376dee69faf1b9121f902df27))
+* **http:** match content types without regard to extension case ([cb60839](https://github.com/mhajder/tftp-rs/commit/cb608393d621efc0cea06f69969512af5a7df72c))
+* **http:** refuse methods other than GET and HEAD with 405 ([ecf89d0](https://github.com/mhajder/tftp-rs/commit/ecf89d0afe835769d121b8b39541a36d5fb98289))
+* **http:** stop only on a true shutdown signal and wait for the task on exit ([1cd05f4](https://github.com/mhajder/tftp-rs/commit/1cd05f4fc6e755e8b6897b8ce33ae837a1cec591))
+* recognise an oversized datagram on every platform ([8ad3d2b](https://github.com/mhajder/tftp-rs/commit/8ad3d2b1693b7c54439f40b61c5a35e1199c1400))
+* refuse upload blocks longer than the negotiated block size ([de0d54c](https://github.com/mhajder/tftp-rs/commit/de0d54c79d950dd79565d1c82ea4340d1e961861))
+* restore the terminal on panics, errors and signals ([71ec7cb](https://github.com/mhajder/tftp-rs/commit/71ec7cb27d6f6468b78b0a61311266ebc1484cb2))
+* serve IPv4 clients on an IPv6 wildcard bind everywhere ([9bb1a1f](https://github.com/mhajder/tftp-rs/commit/9bb1a1f209836454624932e417e3b4e447e129c1))
+* **ui:** escape control characters in names on the dashboard ([515626f](https://github.com/mhajder/tftp-rs/commit/515626f3137a36b70984382c106fc6f8e3cbd95e))
+* **ui:** label unknown-size downloads as downloaded ([1de47f4](https://github.com/mhajder/tftp-rs/commit/1de47f4175f99b314cecd0bb4175cb4f1f767921))
+* **ui:** show local time, and the full date in kept logs ([1cab473](https://github.com/mhajder/tftp-rs/commit/1cab4730428d6326bdf2ac5add406b3bd5c30eda))
+* **ui:** walk the shared-files tree off the dashboard thread ([35a18cc](https://github.com/mhajder/tftp-rs/commit/35a18cc583df1850c125c4e4e96e95043960b713))
+
+
+### 📚 Documentation
+
+* add runnable examples ([680c3b1](https://github.com/mhajder/tftp-rs/commit/680c3b1821e5098c10c36a79b3de2fc6db9ba855))
+
+
+### 🧩 CI
+
+* build, lint and test on macOS and Windows ([#54](https://github.com/mhajder/tftp-rs/issues/54)) ([fda7e65](https://github.com/mhajder/tftp-rs/commit/fda7e65695d6fdbdb36cf694bb1fbaa35aa6d4d2))
+* scan dependencies for vulnerability advisories ([26885f1](https://github.com/mhajder/tftp-rs/commit/26885f1e5288bc3f2f49120c0fa97f57e516e1fe))
+* use conventional commit prefixes for dependabot ([c9656b4](https://github.com/mhajder/tftp-rs/commit/c9656b4c4e75c573f2e1c8d084bd5ce1f571fa65))
+
+
+### 📦 Build
+
+* check Cargo.toml ordering with cargo-sort in pre-commit ([4564d48](https://github.com/mhajder/tftp-rs/commit/4564d488d02e22c93e896a803c1c92a242bef7ec))
+* check dependencies with cargo-deny in pre-commit ([6a47ec6](https://github.com/mhajder/tftp-rs/commit/6a47ec68e352297a5fd8355c9d0207ea0219f791))
+* enable tokio's multi-threaded runtime only for the binary ([42246de](https://github.com/mhajder/tftp-rs/commit/42246de2c8909ced4e4a0b1405ef63347d4e2d27))
+* rename the typos config to .typos.toml and skip the changelog ([aab98e7](https://github.com/mhajder/tftp-rs/commit/aab98e735ed7eb3bbcb6bb569cd76eb95b9abb6b))
+* sort Cargo.toml sections with cargo-sort ([6c52233](https://github.com/mhajder/tftp-rs/commit/6c52233b313dd97bd344f473af309cc37684efdd))
+
+
+### 🧪 Tests
+
+* cover the dashboard, protocol edge cases and handler errors ([126dd17](https://github.com/mhajder/tftp-rs/commit/126dd1796639251366e1ed12663e293bc71eed80))
+* run the block-number rollover test with windowed transfers ([41c6d5d](https://github.com/mhajder/tftp-rs/commit/41c6d5d9e977328e04bb8446af485cbd31f8252a))
+
 ## [0.4.3](https://github.com/mhajder/tftp-rs/compare/v0.4.2...v0.4.3) (2026-11-09)
 
 
