@@ -55,7 +55,7 @@ while it does.
 - **Path sanitization**: prevents directory traversal attacks
 - **Overwrite protection**: WRQ for existing files can be rejected with `--allow-overwrite false` (returns error code 6)
 - **Access control**: `--disable-read` or `--disable-write` to restrict what operations clients may perform (`--disable-read` refuses to run alongside `--http-port`, which would hand out the same files anyway)
-- **Resource limits**: `--max-concurrent-transfers` (default 256) bounds the sockets and open files unanswered requests can tie up; `--max-upload-size` caps what a single upload may write (off by default)
+- **Resource limits**: `--max-concurrent-transfers` (default 256) bounds the sockets and open files unanswered requests can tie up, and `--max-timeout` (default 10 s) caps the per-reply timeout a client may ask for, which would otherwise let one request hold them for 47 minutes; `--max-upload-size` caps what a single upload may write (off by default)
 - **Interface pinning**: `--interface` binds every socket to one network device on Linux and macOS, and fails instead of falling back to an unbound socket
 
 ### Dashboard & extras
@@ -167,6 +167,7 @@ Options:
   -l, --log-file <LOG_FILE>            Optional file path to write logs to
       --http-port <PORT>               Enable HTTP file server on the specified port
   -t, --timeout <MS>                   Reply timeout in milliseconds, at least 1 [default: 500]
+      --max-timeout <SECS>             Largest RFC 2349 timeout a client may ask for (0 = refuse) [default: 10]
       --max-block-size <BYTES>         Max negotiable blksize, 0 or at least 8 (0 = OS auto-detect) [default: 0]
   -w, --max-window-size <N>            Max RFC 7440 window size (1 = disable) [default: 1]
       --allow-overwrite <BOOL>         Allow overwriting existing files on WRQ [default: true]
@@ -284,7 +285,7 @@ When a client includes options in its RRQ/WRQ request, the server responds with 
 | Option       | RFC  | Description |
 |--------------|------|-------------|
 | `blksize`    | 2348 | Block payload size, 8–65,464 bytes (default 512). Capped by `--max-block-size` and OS UDP limit. |
-| `timeout`    | 2349 | Per-transfer reply timeout in seconds (1–255). Overrides the server default for that transfer. |
+| `timeout`    | 2349 | Per-transfer reply timeout in seconds (1–255). Overrides the server default for that transfer. Capped by `--max-timeout` (default 10): a larger request is left unacknowledged, unless it is no longer than `--timeout`. |
 | `tsize`      | 2349 | On octet RRQ: server reports the file size. On netascii RRQ: left unacknowledged, since the encoded transfer is longer than the file on disk. On WRQ: server echoes back the client's value. |
 | `windowsize` | 7440 | Number of DATA blocks sent before waiting for an ACK. Capped by `--max-window-size`. |
 

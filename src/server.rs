@@ -58,6 +58,13 @@ const DEFAULT_TIMEOUT_MS: u64 = 500;
 /// Maximum retransmission attempts before giving up.
 const MAX_RETRIES: u32 = 10;
 
+/// Largest RFC 2349 timeout a client may ask for, in seconds.
+///
+/// An unanswered transfer holds its slot for `max_retries + 1` timeouts, so
+/// this bounds that at under two minutes with the default retries, where
+/// the 255 seconds the option allows would make it 47.
+const DEFAULT_MAX_TIMEOUT_SECS: u8 = 10;
+
 /// How many transfers may run at once before further requests are turned away.
 ///
 /// Two file descriptors per transfer, so this leaves a wide margin under the
@@ -92,8 +99,23 @@ static MAX_SENDABLE_BLKSIZE: OnceLock<usize> = OnceLock::new();
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// Reply timeout in milliseconds (default 500).
-    /// Can be overridden by client via RFC 2349 timeout option.
+    /// Can be overridden by client via RFC 2349 timeout option, up to
+    /// [`max_timeout_secs`](Self::max_timeout_secs).
     pub timeout_ms: u64,
+    /// Largest timeout, in seconds, a client may ask for with the RFC 2349
+    /// timeout option (default 10), unless it is no longer than
+    /// [`timeout_ms`](Self::timeout_ms). 0 refuses the option altogether.
+    ///
+    /// An unanswered transfer holds its slot, a socket and an open file for
+    /// `max_retries + 1` timeouts. Uncapped, one request asking for the
+    /// option's maximum of 255 seconds would hold them for 47 minutes, and a
+    /// few hundred such requests would lock every client out for that long.
+    /// The option has to be answered with the value asked for or not at all,
+    /// so a request above the cap is left unacknowledged and the transfer
+    /// keeps [`timeout_ms`](Self::timeout_ms). A request no longer than
+    /// `timeout_ms` is accepted whatever the cap: it can only shorten that
+    /// hold.
+    pub max_timeout_secs: u8,
     /// Maximum allowed blksize. Useful when serving behind a VPN.
     /// 0 means use OS-detected maximum.
     pub max_block_size: usize,
@@ -132,6 +154,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            max_timeout_secs: DEFAULT_MAX_TIMEOUT_SECS,
             max_block_size: 0,
             max_window_size: 1,
             allow_overwrite: true,
@@ -745,10 +768,16 @@ fn negotiate_options(
         acked.insert("blksize".to_string(), blksize.to_string());
     }
 
-    // RFC 2349: timeout option (in seconds).
+    // RFC 2349: timeout option (in seconds). It cannot be answered with a
+    // smaller value, so one above the configured cap is not acknowledged.
+    // One no longer than the server's own timeout is always fine: it only
+    // ever shortens how long an unanswered transfer holds its slot.
     if let Some(val) = client_options.get("timeout")
         && let Ok(requested) = val.parse::<u8>()
         && (MIN_TIMEOUT..=MAX_TIMEOUT).contains(&requested)
+        && config.max_timeout_secs > 0
+        && (requested <= config.max_timeout_secs
+            || u64::from(requested) * 1000 <= config.timeout_ms)
     {
         timeout_ms = (requested as u64) * 1000;
         acked.insert("timeout".to_string(), requested.to_string());
@@ -2744,6 +2773,52 @@ mod tests {
         // With a huge window, a block 1000 behind is still behind.
         assert!(!is_beyond_gap(9_000, 10_000, u16::MAX));
         assert!(is_beyond_gap(11_000, 10_000, u16::MAX));
+    }
+
+    fn timeout_option(requested: &str, config: &ServerConfig) -> Option<String> {
+        let options = HashMap::from([("timeout".to_string(), requested.to_string())]);
+        negotiate_options(&options, config).oack.remove("timeout")
+    }
+
+    #[test]
+    fn a_timeout_above_the_cap_is_not_acknowledged() {
+        let config = ServerConfig::default();
+        assert_eq!(timeout_option("10", &config).as_deref(), Some("10"));
+        assert_eq!(timeout_option("11", &config), None);
+        assert_eq!(timeout_option("255", &config), None);
+
+        let options = HashMap::from([("timeout".to_string(), "255".to_string())]);
+        assert_eq!(
+            negotiate_options(&options, &config).timeout_ms,
+            config.timeout_ms
+        );
+
+        let generous = ServerConfig {
+            max_timeout_secs: 255,
+            ..ServerConfig::default()
+        };
+        assert_eq!(timeout_option("255", &generous).as_deref(), Some("255"));
+
+        let refused = ServerConfig {
+            max_timeout_secs: 0,
+            ..ServerConfig::default()
+        };
+        assert_eq!(timeout_option("1", &refused), None);
+
+        // A server timeout above the cap: anything up to it only shortens a
+        // transfer's hold, so it is accepted.
+        let slow = ServerConfig {
+            timeout_ms: 30_000,
+            ..ServerConfig::default()
+        };
+        assert_eq!(timeout_option("15", &slow).as_deref(), Some("15"));
+        assert_eq!(timeout_option("30", &slow).as_deref(), Some("30"));
+        assert_eq!(timeout_option("31", &slow), None);
+        let slow_refused = ServerConfig {
+            max_timeout_secs: 0,
+            ..slow
+        };
+        assert_eq!(timeout_option("15", &slow_refused), None);
     }
 
     #[test]

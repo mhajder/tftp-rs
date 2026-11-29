@@ -57,6 +57,12 @@ struct Cli {
     #[arg(short, long, default_value_t = 500)]
     timeout: u64,
 
+    /// Largest RFC 2349 timeout, in seconds, a client may ask for. A request
+    /// above it is not acknowledged and the transfer keeps --timeout. One no
+    /// longer than --timeout is always accepted. 0 = refuse the option.
+    #[arg(long, default_value_t = 10)]
+    max_timeout: u8,
+
     /// Maximum block size (blksize) to negotiate with clients. Useful when
     /// accessing clients through a VPN with limited MTU. 0 = OS-detected max,
     /// otherwise at least 8.
@@ -112,6 +118,7 @@ struct Cli {
 fn server_config(cli: &Cli) -> ServerConfig {
     ServerConfig {
         timeout_ms: cli.timeout,
+        max_timeout_secs: cli.max_timeout,
         max_block_size: cli.max_block_size,
         max_window_size: cli.max_window_size,
         allow_overwrite: cli.allow_overwrite,
@@ -389,6 +396,13 @@ mod tests {
         let mut argv = vec!["tftp-rs"];
         argv.extend_from_slice(args);
         server_config(&Cli::try_parse_from(argv).expect("arguments"))
+    }
+
+    #[test]
+    fn the_timeout_cap_defaults_to_ten_seconds() {
+        assert_eq!(config_for(&[]).max_timeout_secs, 10);
+        assert_eq!(config_for(&["--max-timeout", "0"]).max_timeout_secs, 0);
+        assert_eq!(config_for(&["--max-timeout", "255"]).max_timeout_secs, 255);
     }
 
     #[test]
