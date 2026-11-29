@@ -2670,6 +2670,24 @@ pub fn sanitize_path(dir: &Path, filename: &str) -> Result<PathBuf> {
         return Err(anyhow!("invalid filename"));
     }
 
+    // Only plain names, on every platform. On Windows `C:fw.bin` carries a
+    // drive prefix, and joining it would replace `dir` rather than extend
+    // it. The containment check below would still catch where it led, but a
+    // name like that has no business getting that far.
+    if !clean
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(anyhow!("paths must be relative to the served directory"));
+    }
+
+    // A colon past the drive letter names an NTFS alternate data stream
+    // (`fw.bin:hidden`), which a Windows filename cannot otherwise contain.
+    #[cfg(windows)]
+    if normalized.contains(':') {
+        return Err(anyhow!("alternate data streams are not allowed"));
+    }
+
     let candidate = dir.join(&clean);
 
     // For existing files, canonicalize and verify containment.
@@ -2914,6 +2932,17 @@ mod tests {
         assert!(!is_too_large_to_send(&std::io::Error::from_raw_os_error(
             libc::ENOBUFS
         )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_rejects_drive_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(sanitize_path(dir.path(), "C:fw.bin").is_err());
+        assert!(sanitize_path(dir.path(), "D:/fw.bin").is_err());
+        assert!(sanitize_path(dir.path(), "sub/C:fw.bin").is_err());
+        assert!(sanitize_path(dir.path(), "fw.bin:hidden").is_err());
+        assert!(sanitize_path(dir.path(), "fw.bin::$DATA").is_err());
     }
 
     #[test]
