@@ -2312,3 +2312,32 @@ async fn an_ipv6_wildcard_listener_serves_ipv4_clients() {
     shutdown_tx.send(true).expect("shutdown signal");
     server.await.expect("server task").expect("server result");
 }
+
+#[tokio::test]
+async fn a_trailing_netascii_cr_that_lands_exactly_on_the_limit_is_kept() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let config = ServerConfig {
+        max_upload_bytes: 5,
+        ..ServerConfig::default()
+    };
+    let (address, shutdown_tx, server, _events) = start(dir.path(), config).await;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client socket");
+    client
+        .send_to(&request(2, "edge.txt", "netascii", &[]), address)
+        .await
+        .expect("WRQ");
+    let (ack0, transfer) = recv(&client).await;
+    assert_eq!((opcode(&ack0), block(&ack0)), (4, 0));
+
+    // Four bytes, then the held-back CR: five stored, against a limit of five.
+    send_data(&client, transfer, 1, b"abcd\r").await;
+    expect_ack(&client, 1).await;
+
+    shutdown_tx.send(true).expect("shutdown signal");
+    server.await.expect("server task").expect("server result");
+    assert_eq!(
+        std::fs::read(dir.path().join("edge.txt")).expect("stored upload"),
+        b"abcd\r"
+    );
+}

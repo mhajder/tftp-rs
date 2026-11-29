@@ -954,6 +954,57 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboard_shows_status_transfers_and_logs() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let mut app = app_for(dir.path());
+        app.online = true;
+        app.http_addr = Some("127.0.0.1:8080".parse().unwrap());
+        app.transfers = vec![
+            transfer(1, "fw.bin", TransferKind::Download, Some(1000), 500),
+            transfer(2, "upload.cfg", TransferKind::Upload, None, 2048),
+            transfer(3, "generated.txt", TransferKind::Download, None, 10),
+        ];
+        app.push_log("hello from the log".into());
+
+        let screen = render(&mut app, 140, 40);
+        for expected in [
+            "ONLINE",
+            "Port: 69",
+            "HTTP: 8080",
+            "[DL] fw.bin",
+            "[UL] upload.cfg",
+            "50%",
+            "2.0 KB uploaded",
+            "10 B downloaded",
+            "hello from the log",
+            "(reading directory...)",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+
+        app.online = false;
+        app.transfers.clear();
+        // HTTP on an address of its own is shown in full.
+        app.http_addr = Some("0.0.0.0:8080".parse().unwrap());
+        wait_for_tree(&mut app);
+        let screen = render(&mut app, 140, 40);
+        for expected in [
+            "OFFLINE",
+            "HTTP: 0.0.0.0:8080",
+            "No active transfers",
+            "(empty directory)",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+    }
+
+    #[test]
     fn control_characters_in_names_are_shown_escaped() {
         let dir = tempfile::tempdir().expect("temporary directory");
         // Windows does not allow control characters in file names.
@@ -974,6 +1025,148 @@ mod tests {
         if let Some(name) = on_disk {
             assert!(screen.contains(&single_line(name)), "{screen}");
         }
+    }
+
+    #[test]
+    fn the_quit_dialog_shows_its_choice() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let mut app = app_for(dir.path());
+        app.show_quit_dialog = true;
+        let screen = render(&mut app, 100, 30);
+        for expected in ["Quit", "Are you sure?", "Yes", "No"] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+        // The choice is shown only by colour, so look at the cells.
+        let highlighted = |app: &mut App| {
+            let backend = ratatui::backend::TestBackend::new(100, 30);
+            let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+            terminal.draw(|f| draw(f, app)).expect("draw");
+            let buffer = terminal.backend().buffer().clone();
+            let row =
+                |y: u16| -> Vec<&str> { (0..100_u16).map(|x| buffer[(x, y)].symbol()).collect() };
+            let at = |cells: &[&str], word: &str| {
+                let word: Vec<String> = word.chars().map(String::from).collect();
+                cells.windows(word.len()).position(|w| w == word.as_slice())
+            };
+            // Only the dialog's own row: "No" also starts "No active transfers".
+            let y = (0..30_u16)
+                .find(|&y| at(&row(y), "Are you sure?").is_some())
+                .expect("dialog on screen");
+            let cells = row(y);
+            let bg = |word: &str| {
+                let x = at(&cells, word).unwrap_or_else(|| panic!("{word:?} not in dialog"));
+                buffer[(x as u16, y)].bg
+            };
+            (bg("Yes"), bg("No"))
+        };
+        assert_eq!(highlighted(&mut app), (Color::Reset, Color::Red), "No");
+        app.quit_selection = true;
+        assert_eq!(highlighted(&mut app), (Color::Green, Color::Reset), "Yes");
+    }
+
+    #[test]
+    fn the_shared_files_tree_draws_its_branches() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        std::fs::create_dir_all(dir.path().join("configs/switches")).expect("directories");
+        std::fs::write(dir.path().join("configs/switches/sw1.cfg"), b"hostname sw1").expect("file");
+        std::fs::write(dir.path().join("fw.bin"), vec![0_u8; 2048]).expect("file");
+        let mut app = app_for(dir.path());
+        wait_for_tree(&mut app);
+
+        let screen = render(&mut app, 140, 40);
+        for expected in [
+            "configs/",
+            "switches/",
+            "sw1.cfg",
+            "fw.bin",
+            "(2.0 KB)",
+            "\u{2514}\u{2500}\u{2500}",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn focus_cycles_and_scrolling_stays_in_bounds() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let mut app = app_for(dir.path());
+        assert_eq!(app.focused_panel, FocusedPanel::Logs);
+        app.cycle_focus();
+        assert_eq!(app.focused_panel, FocusedPanel::Files);
+        app.scroll_down();
+        app.scroll_down();
+        app.scroll_up();
+        assert_eq!(app.files_scroll, 1);
+        app.cycle_focus();
+        assert_eq!(app.focused_panel, FocusedPanel::Transfers);
+        app.scroll_up();
+        assert_eq!(app.transfers_scroll, 0, "scrolling up stops at the top");
+        app.scroll_down();
+        assert_eq!(app.transfers_scroll, 1);
+        app.cycle_focus();
+        assert_eq!(app.focused_panel, FocusedPanel::Logs);
+
+        // The log scrolls no further than its last line.
+        app.push_log("one".into());
+        app.push_log("two".into());
+        for _ in 0..5 {
+            app.scroll_down();
+        }
+        assert_eq!(app.log_scroll, 1);
+        app.scroll_up();
+        app.scroll_up();
+        assert_eq!(app.log_scroll, 0);
+
+        // Every panel says so while focused.
+        for title in [
+            "Shared Files (focused)",
+            "Active Transfers (focused)",
+            "Logs (focused,",
+        ] {
+            app.cycle_focus();
+            let screen = render(&mut app, 120, 30);
+            assert!(screen.contains(title), "missing {title:?} in\n{screen}");
+        }
+    }
+
+    #[test]
+    fn the_log_keeps_its_last_lines_and_writes_them_all_to_the_file() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let log_path = dir.path().join("tftp.log");
+        let writer = BufWriter::new(File::create(&log_path).expect("log file"));
+        let mut app = App::new(
+            "127.0.0.1".parse().unwrap(),
+            None,
+            69,
+            None,
+            dir.path().to_path_buf(),
+            Some(writer),
+        );
+        for i in 0..MAX_LOG_LINES + 5 {
+            app.push_log(format!("line {i}"));
+        }
+        app.push_log("forged\nentry".into());
+
+        assert_eq!(app.logs.len(), MAX_LOG_LINES);
+        assert!(app.logs.back().unwrap().ends_with("forged\\nentry"));
+        let written = std::fs::read_to_string(&log_path).expect("log file");
+        assert_eq!(written.lines().count(), MAX_LOG_LINES + 6);
+        let first = written.lines().next().unwrap();
+        assert!(first.ends_with("line 0"));
+        // The file carries the date and offset: "2025-07-04T09:30:00+02:00 line 0".
+        let stamp = first.split(' ').next().unwrap();
+        assert!(
+            stamp.parse::<jiff::Timestamp>().is_ok(),
+            "not an RFC 3339 timestamp: {first}"
+        );
+        // The dashboard keeps the short form: "[09:30:00] ...".
+        assert!(app.logs.back().unwrap().starts_with('['));
     }
 
     #[test]
@@ -1009,6 +1202,32 @@ mod tests {
             let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(hours));
             assert_eq!(log_timestamp(&moment.to_zoned_datetime(zone)), expected);
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_named_interface_lists_its_own_addresses() {
+        let loopback = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let ips = get_interface_ips("0.0.0.0".parse().unwrap(), Some(loopback));
+        assert!(ips.contains(&"127.0.0.1".to_string()), "{ips:?}");
+        assert!(
+            ips.iter()
+                .all(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()),
+            "{ips:?}"
+        );
+
+        assert!(interface_has_address(
+            loopback,
+            "127.0.0.1".parse().unwrap()
+        ));
+        assert!(!interface_has_address(
+            loopback,
+            "192.0.2.1".parse().unwrap()
+        ));
     }
 
     #[test]

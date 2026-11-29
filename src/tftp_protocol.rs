@@ -488,6 +488,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_packets_are_rejected() {
+        for (packet, why) in [
+            (&b""[..], "empty"),
+            (&b"\x00"[..], "one byte"),
+            (&b"\x00\x09rest"[..], "unknown opcode"),
+            (&b"\x00\x01"[..], "RRQ without filename or mode"),
+            (&b"\x00\x01fw.bin\x00"[..], "RRQ without mode"),
+            (&b"\x00\x01\x00octet\x00"[..], "empty filename"),
+            (&b"\x00\x01\xff\xfe\x00octet\x00"[..], "filename not UTF-8"),
+            (&b"\x00\x03\x00"[..], "DATA without a full block number"),
+            (&b"\x00\x04\x00"[..], "ACK without a full block number"),
+            (&b"\x00\x05\x00"[..], "ERROR without a full code"),
+        ] {
+            assert!(Packet::from_bytes(packet).is_err(), "{why} was accepted");
+        }
+    }
+
+    #[test]
+    fn every_packet_kind_round_trips_and_names_itself() {
+        let options = HashMap::from([("blksize".to_string(), "1024".to_string())]);
+        let packets = [
+            (
+                Packet::RRQ {
+                    filename: "a".into(),
+                    mode: "octet".into(),
+                    options: options.clone(),
+                },
+                "RRQ",
+            ),
+            (
+                Packet::WRQ {
+                    filename: "b".into(),
+                    mode: "netascii".into(),
+                    options: options.clone(),
+                },
+                "WRQ",
+            ),
+            (
+                Packet::DATA {
+                    block_num: 9,
+                    data: vec![1, 2, 3],
+                },
+                "DATA",
+            ),
+            (Packet::ACK { block_num: 9 }, "ACK"),
+            (Packet::error(2, "Access violation"), "ERROR"),
+            (Packet::OACK { options }, "OACK"),
+        ];
+        for (packet, kind) in packets {
+            assert_eq!(packet.kind(), kind);
+            let bytes = packet.to_bytes();
+            let parsed = Packet::from_bytes(&bytes).expect(kind);
+            assert_eq!(parsed.kind(), kind);
+            assert_eq!(parsed.to_bytes(), bytes, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_cr_split_across_blocks_is_resolved_by_the_next_one() {
+        // \r | \0  is a CR.
+        let mut decoder = NetasciiDecoder::new();
+        assert_eq!(decoder.decode(b"a\r"), b"a");
+        assert_eq!(decoder.decode(b"\0b"), b"\rb");
+        // \r | x  is a bare CR, and x is kept.
+        assert_eq!(decoder.decode(b"c\r"), b"c");
+        assert_eq!(decoder.decode(b"xy"), b"\rxy");
+        // \r | (empty block): an empty block ends a transfer, so the CR
+        // stands alone and comes out then, not again from finish().
+        assert_eq!(decoder.decode(b"\r"), b"");
+        assert_eq!(decoder.decode(b""), b"\r");
+        assert_eq!(decoder.finish(), b"");
+        // Held at the end with no block after it, finish() emits it once.
+        assert_eq!(decoder.decode(b"\r"), b"");
+        assert_eq!(decoder.finish(), b"\r");
+        assert_eq!(decoder.finish(), b"", "emitted only once");
+        // A bare CR inside a block, followed by an ordinary byte.
+        assert_eq!(decoder.decode(b"1\r2"), b"1\r2");
+    }
+
+    #[test]
+    fn encoder_overflow_carries_into_the_next_block() {
+        let mut encoder = NetasciiEncoder::new();
+        // Each LF and CR doubles, so four of them need eight bytes.
+        let first = encoder.encode(b"\n\r\n\r", 4);
+        assert_eq!(first.len(), 4);
+        assert!(encoder.has_overflow());
+        let second = encoder.encode(b"z", 4);
+        let mut all = first;
+        all.extend(second);
+        all.extend(encoder.drain_overflow(64));
+        assert_eq!(all, b"\r\n\r\0\r\n\r\0z");
+        assert!(!encoder.has_overflow());
+
+        // An overflow larger than one block drains a block at a time.
+        let mut encoder = NetasciiEncoder::new();
+        let _ = encoder.encode(&[b'\n'; 8], 2);
+        let drained = encoder.drain_overflow(3);
+        assert_eq!(drained.len(), 3);
+        assert!(encoder.has_overflow());
+    }
+
+    #[test]
     fn round_trip_rrq() {
         let pkt = Packet::RRQ {
             filename: "hello.txt".into(),

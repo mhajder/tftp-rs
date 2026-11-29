@@ -714,6 +714,168 @@ mod tests {
     }
 
     #[test]
+    fn every_error_kind_has_its_tftp_code() {
+        let cases = [
+            (HandlerError::not_found(anyhow!("a")), 1),
+            (HandlerError::access_violation(anyhow!("b")), 2),
+            (HandlerError::disk_full(anyhow!("c")), 3),
+            (HandlerError::illegal_operation(anyhow!("d")), 4),
+            (HandlerError::already_exists(anyhow!("e")), 6),
+        ];
+        for (error, code) in cases {
+            assert_eq!(error.kind().reply().0, code, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_handler_error_shows_its_cause() {
+        let io = std::io::Error::other("disk on fire");
+        let error = HandlerError::new(
+            ErrorKind::AccessViolation,
+            anyhow::Error::new(io).context("cannot store fw.bin"),
+        );
+        assert_eq!(error.to_string(), "cannot store fw.bin");
+        assert!(format!("{error:?}").contains("AccessViolation"));
+        let source = std::error::Error::source(&error).expect("source");
+        assert_eq!(source.to_string(), "disk on fire");
+        assert_eq!(error.into_error().root_cause().to_string(), "disk on fire");
+    }
+
+    fn peer() -> SocketAddr {
+        "192.0.2.7:4000".parse().unwrap()
+    }
+
+    async fn upload(
+        handler: &FsHandler,
+        name: &str,
+        id: u64,
+        overwrite: bool,
+    ) -> Result<FsUpload, HandlerError> {
+        let mut request = WriteRequest::new(peer(), name);
+        request.id = id;
+        request.allow_overwrite = overwrite;
+        handler.write(request).await
+    }
+
+    #[tokio::test]
+    async fn fs_reads_refuse_what_is_not_a_servable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("fw.bin.3.part"), b"half").unwrap();
+        let handler = FsHandler::new(dir.path());
+        assert_eq!(handler.dir(), dir.path());
+
+        for (name, kind) in [
+            ("missing.bin", ErrorKind::NotFound),
+            ("sub", ErrorKind::NotFound),
+            ("fw.bin.3.part", ErrorKind::NotFound),
+            ("../outside", ErrorKind::IllegalOperation),
+        ] {
+            let error = handler
+                .read(ReadRequest::new(peer(), name))
+                .await
+                .expect_err(name);
+            assert_eq!(error.kind(), kind, "{name}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_reads_report_an_unreadable_file_as_an_access_violation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.bin");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway, and then there is nothing to test.
+        if std::fs::File::open(&path).is_ok() {
+            return;
+        }
+        let error = FsHandler::new(dir.path())
+            .read(ReadRequest::new(peer(), "secret.bin"))
+            .await
+            .expect_err("unreadable");
+        assert_eq!(error.kind(), ErrorKind::AccessViolation, "{error}");
+    }
+
+    #[tokio::test]
+    async fn fs_writes_refuse_targets_they_could_not_promote() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("taken.bin"), b"old").unwrap();
+        let handler = FsHandler::new(dir.path());
+
+        for (name, overwrite, kind) in [
+            ("fw.bin.9.part", true, ErrorKind::AccessViolation),
+            ("sub", true, ErrorKind::AccessViolation),
+            ("taken.bin", false, ErrorKind::AlreadyExists),
+            ("../outside", true, ErrorKind::IllegalOperation),
+        ] {
+            let error = upload(&handler, name, 1, overwrite).await.expect_err(name);
+            assert_eq!(error.kind(), kind, "{name}: {error}");
+        }
+        assert_eq!(std::fs::read(dir.path().join("taken.bin")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appears_during_an_upload_is_not_overwritten() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let handler = FsHandler::new(dir.path());
+
+        let mut writer = upload(&handler, "race.bin", 4, false)
+            .await
+            .expect("upload starts");
+        writer.write_all(b"mine").await.unwrap();
+        writer.shutdown().await.unwrap();
+        // Someone else gets there first.
+        std::fs::write(dir.path().join("race.bin"), b"theirs").unwrap();
+
+        let error = writer.commit().await.expect_err("name taken meanwhile");
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(dir.path().join("race.bin")).unwrap(),
+            b"theirs"
+        );
+        assert!(
+            !dir.path().join("race.bin.4.part").exists(),
+            "staging file left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_upload_leaves_nothing_behind() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let handler = FsHandler::new(dir.path());
+        let mut writer = upload(&handler, "deep/new/fw.bin", 5, true)
+            .await
+            .expect("upload starts");
+        writer.write_all(b"partial").await.unwrap();
+        writer.flush().await.unwrap();
+        assert!(dir.path().join("deep/new/fw.bin.5.part").exists());
+        drop(writer);
+        assert!(!dir.path().join("deep/new/fw.bin.5.part").exists());
+        assert!(!dir.path().join("deep/new/fw.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn an_upload_replaces_a_file_when_allowed() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cfg.txt"), b"old").unwrap();
+        let handler = FsHandler::new(dir.path());
+        let mut writer = upload(&handler, "cfg.txt", 6, true)
+            .await
+            .expect("upload starts");
+        writer.write_all(b"new").await.unwrap();
+        writer.shutdown().await.unwrap();
+        writer.commit().await.expect("commit");
+        assert_eq!(std::fs::read(dir.path().join("cfg.txt")).unwrap(), b"new");
+        assert!(!dir.path().join("cfg.txt.6.part").exists());
+    }
+
+    #[test]
     fn io_errors_map_to_tftp_codes() {
         let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
         assert_eq!(HandlerError::from(full).kind(), ErrorKind::DiskFull);

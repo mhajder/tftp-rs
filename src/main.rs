@@ -434,45 +434,58 @@ async fn run_tui(
         if event::poll(Duration::from_millis(100))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
+            && handle_key(app, key.code, key.modifiers) == KeyOutcome::Quit
         {
-            // Raw mode turns Ctrl+C into an ordinary key instead of SIGINT,
-            // so it has to be handled here to work as it does everywhere
-            // else: quit straight away, dialog or not.
-            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                return Ok(());
-            }
-            if app.show_quit_dialog {
-                match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => return Ok(()),
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                        app.show_quit_dialog = false;
-                    }
-                    KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
-                        app.quit_selection = !app.quit_selection;
-                    }
-                    KeyCode::Enter => {
-                        if app.quit_selection {
-                            return Ok(());
-                        } else {
-                            app.show_quit_dialog = false;
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => {
-                        app.show_quit_dialog = true;
-                        app.quit_selection = false;
-                    }
-                    KeyCode::Tab => app.cycle_focus(),
-                    KeyCode::Up => app.scroll_up(),
-                    KeyCode::Down => app.scroll_down(),
-                    _ => {}
-                }
-            }
+            return Ok(());
         }
     }
+}
+
+/// What a key press means for the dashboard loop.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyOutcome {
+    Continue,
+    Quit,
+}
+
+/// Apply one key press to the dashboard.
+fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> KeyOutcome {
+    // Raw mode turns Ctrl+C into an ordinary key instead of SIGINT, so it
+    // has to be handled here to work as it does everywhere else: quit
+    // straight away, dialog or not.
+    if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+        return KeyOutcome::Quit;
+    }
+    if app.show_quit_dialog {
+        match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => return KeyOutcome::Quit,
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                app.show_quit_dialog = false;
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
+                app.quit_selection = !app.quit_selection;
+            }
+            KeyCode::Enter => {
+                if app.quit_selection {
+                    return KeyOutcome::Quit;
+                }
+                app.show_quit_dialog = false;
+            }
+            _ => {}
+        }
+    } else {
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => {
+                app.show_quit_dialog = true;
+                app.quit_selection = false;
+            }
+            KeyCode::Tab => app.cycle_focus(),
+            KeyCode::Up => app.scroll_up(),
+            KeyCode::Down => app.scroll_down(),
+            _ => {}
+        }
+    }
+    KeyOutcome::Continue
 }
 
 /// The terminal in raw mode on the alternate screen, put back as it was when
@@ -677,6 +690,156 @@ mod tests {
         let mut argv = vec!["tftp-rs"];
         argv.extend_from_slice(args);
         server_config(&Cli::try_parse_from(argv).expect("arguments"))
+    }
+
+    fn test_app() -> App {
+        App::new(
+            "127.0.0.1".parse().unwrap(),
+            None,
+            69,
+            None,
+            std::env::temp_dir(),
+            None,
+        )
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> KeyOutcome {
+        handle_key(app, code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_anywhere() {
+        let mut app = test_app();
+        assert_eq!(
+            handle_key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyOutcome::Quit
+        );
+        app.show_quit_dialog = true;
+        assert_eq!(
+            handle_key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyOutcome::Quit
+        );
+        // A plain c is just a key.
+        app.show_quit_dialog = false;
+        assert_eq!(press(&mut app, KeyCode::Char('c')), KeyOutcome::Continue);
+    }
+
+    #[test]
+    fn q_asks_before_quitting() {
+        let mut app = test_app();
+        for open in [KeyCode::Char('q'), KeyCode::Esc] {
+            assert_eq!(press(&mut app, open), KeyOutcome::Continue);
+            assert!(app.show_quit_dialog);
+            assert!(!app.quit_selection, "the dialog starts on No");
+            assert_eq!(press(&mut app, KeyCode::Char('n')), KeyOutcome::Continue);
+            assert!(!app.show_quit_dialog);
+        }
+
+        // Enter on No closes the dialog; toggled to Yes, it quits.
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(press(&mut app, KeyCode::Enter), KeyOutcome::Continue);
+        assert!(!app.show_quit_dialog);
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Right);
+        assert!(app.quit_selection);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(press(&mut app, KeyCode::Enter), KeyOutcome::Quit);
+
+        // y quits straight from the dialog, and only from there.
+        let mut app = test_app();
+        assert_eq!(press(&mut app, KeyCode::Char('y')), KeyOutcome::Continue);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(press(&mut app, KeyCode::Char('Y')), KeyOutcome::Quit);
+    }
+
+    #[test]
+    fn tab_and_arrows_move_around_the_panels() {
+        let mut app = test_app();
+        assert_eq!(app.focused_panel, ui::FocusedPanel::Logs);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focused_panel, ui::FocusedPanel::Files);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.files_scroll, 1);
+        // While the dialog is open, Tab toggles the choice instead.
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focused_panel, ui::FocusedPanel::Files);
+        assert!(app.quit_selection);
+    }
+
+    #[test]
+    fn server_events_track_transfers_and_reach_the_log() {
+        let mut app = test_app();
+        let info = server::TransferInfo {
+            id: 7,
+            peer: "192.0.2.7:4000".parse().unwrap(),
+            filename: "fw.bin".into(),
+            kind: server::TransferKind::Download,
+            total_bytes: 1000,
+            transferred: 0,
+            started: std::time::Instant::now(),
+            size_known: true,
+        };
+        handle_server_event(&mut app, ServerEvent::TransferStarted(info.clone()));
+        assert_eq!(app.transfers.len(), 1);
+        assert!(
+            app.logs
+                .back()
+                .unwrap()
+                .contains("Transfer #7 started: DL fw.bin (192.0.2.7:4000)")
+        );
+
+        handle_server_event(
+            &mut app,
+            ServerEvent::TransferProgress {
+                id: 7,
+                transferred: 512,
+                total_bytes: 1000,
+            },
+        );
+        assert_eq!(app.transfers[0].transferred, 512);
+        // Progress for a transfer that is not shown changes nothing.
+        handle_server_event(
+            &mut app,
+            ServerEvent::TransferProgress {
+                id: 99,
+                transferred: 1,
+                total_bytes: 1,
+            },
+        );
+        assert_eq!(app.transfers[0].transferred, 512);
+
+        handle_server_event(&mut app, ServerEvent::TransferComplete(7));
+        assert!(app.transfers.is_empty());
+        assert!(app.logs.back().unwrap().contains("Transfer #7 complete"));
+
+        let upload = server::TransferInfo {
+            id: 8,
+            kind: server::TransferKind::Upload,
+            ..info
+        };
+        handle_server_event(&mut app, ServerEvent::TransferStarted(upload));
+        assert!(app.logs.back().unwrap().contains("started: UL"));
+        handle_server_event(
+            &mut app,
+            ServerEvent::TransferFailed {
+                id: 8,
+                error: "timeout".into(),
+            },
+        );
+        assert!(app.transfers.is_empty());
+        assert!(
+            app.logs
+                .back()
+                .unwrap()
+                .contains("Transfer #8 failed: timeout")
+        );
+
+        handle_server_event(&mut app, ServerEvent::Log("plain line".into()));
+        assert!(app.logs.back().unwrap().ends_with("plain line"));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
