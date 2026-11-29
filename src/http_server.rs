@@ -51,8 +51,12 @@ pub async fn run(
     }))?;
 
     axum::serve(listener, app)
+        // Only `true` stops the server, as in `server::run`. `changed` would
+        // also fire on a `false`, and would wait for ever on a `true` this
+        // receiver had already seen. A dropped sender ends the wait too. The
+        // guard `wait_for` returns is not `Send`, so it is dropped in here.
         .with_graceful_shutdown(async move {
-            let _ = shutdown.changed().await;
+            let _ = shutdown.wait_for(|&stop| stop).await.map(drop);
         })
         .await?;
 
@@ -385,6 +389,58 @@ mod tests {
             request,
         )
         .await
+    }
+
+    /// Start `run` on a free loopback port. Keep the receiver it returns:
+    /// `run` fails if it cannot log.
+    fn start_run(
+        dir: &Path,
+        shutdown: watch::Receiver<bool>,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        mpsc::UnboundedReceiver<ServerEvent>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(run(listener, None, dir.to_path_buf(), tx, shutdown));
+        (server, rx)
+    }
+
+    #[tokio::test]
+    async fn sending_false_does_not_stop_the_http_server() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (server, _events) = start_run(dir.path(), shutdown_rx);
+
+        shutdown_tx.send(false).expect("send false");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!server.is_finished(), "a false must not stop the server");
+
+        shutdown_tx.send(true).expect("send true");
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("true stops the server")
+            .expect("server task")
+            .expect("server result");
+    }
+
+    #[tokio::test]
+    async fn a_receiver_that_already_reads_true_stops_the_http_server() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        shutdown_tx.send(true).expect("send true");
+        // A receiver that has already looked at the `true`, so it is not a
+        // change any more.
+        let mut shutdown_rx = shutdown_rx;
+        assert!(*shutdown_rx.borrow_and_update());
+        let (server, _events) = start_run(dir.path(), shutdown_rx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("the server must not wait for another change")
+            .expect("server task")
+            .expect("server result");
     }
 
     #[tokio::test]

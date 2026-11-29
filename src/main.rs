@@ -221,7 +221,7 @@ async fn main() -> Result<()> {
     };
 
     // Optionally spawn the HTTP file server on the listener bound above.
-    if let Some(http_listener) = http_listener {
+    let http_handle = http_listener.map(|http_listener| {
         let dir = dir.clone();
         let tx = ev_tx.clone();
         let interface = cli.interface.clone();
@@ -231,8 +231,8 @@ async fn main() -> Result<()> {
             {
                 let _ = tx.send(ServerEvent::Log(format!("HTTP server fatal: {e}")));
             }
-        });
-    }
+        })
+    });
 
     // ---------- TUI setup ----------
     enable_raw_mode()?;
@@ -261,8 +261,21 @@ async fn main() -> Result<()> {
     disable_raw_mode()?;
     io::stdout().execute(LeaveAlternateScreen)?;
 
-    // Give the server a moment to shut down cleanly.
-    let _ = tokio::time::timeout(Duration::from_millis(200), server_handle).await;
+    // Give the servers a moment to shut down cleanly. One deadline covers
+    // both: graceful HTTP shutdown waits for downloads in progress, and
+    // quitting should not wait for a slow client.
+    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+        let _ = server_handle.await;
+        if let Some(http_handle) = http_handle {
+            let _ = http_handle.await;
+        }
+    })
+    .await;
+
+    // What the servers logged while stopping still belongs in the log file.
+    while let Ok(ev) = ev_rx.try_recv() {
+        handle_server_event(&mut app, ev);
+    }
 
     result
 }
