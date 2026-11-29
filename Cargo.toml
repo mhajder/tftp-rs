@@ -12,6 +12,10 @@ keywords = ["tftp", "tftp-server", "tftpd", "pxe", "tui"]
 categories = ["network-programming", "command-line-utilities", "asynchronous"]
 include = ["/src", "/tests", "/LICENSE", "/README.md", "/CHANGELOG.md"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+targets = ["x86_64-unknown-linux-gnu"]
+
 [lib]
 name = "tftp_rs"
 path = "src/lib.rs"
@@ -48,10 +52,6 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
-
-[package.metadata.docs.rs]
-no-default-features = true
-targets = ["x86_64-unknown-linux-gnu"]
 
 [profile.release]
 lto = "fat"
