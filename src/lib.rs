@@ -65,6 +65,25 @@
 //! }
 //! ```
 //!
+//! # Examples
+//!
+//! The repository has runnable examples in
+//! [`examples/`](https://github.com/mhajder/tftp-rs/tree/main/examples):
+//!
+//! - `serve_dir`: the smallest embedded server, serving one directory
+//! - `generated`: a [`Handler`](handler::Handler) that builds files for each
+//!   request, such as a per-client iPXE boot script
+//! - `in_memory`: a handler that keeps files and uploads in memory
+//! - `pre_bound_socket`: serving on a socket from systemd socket activation,
+//!   or one bound before dropping privileges
+//! - `progress`: following transfers through
+//!   [`ServerEvent`](server::ServerEvent)s, then shutting down cleanly
+//! - `hardened`: a locked-down, read-only setup with every check done first
+//!
+//! ```sh
+//! cargo run --example generated -- 127.0.0.1:6969
+//! ```
+//!
 //! # Feature flags
 //!
 //! - `tui` (default): builds the `tftp-rs` binary, with its terminal

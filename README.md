@@ -265,6 +265,17 @@ yourself, for systemd socket activation or to bind port 69 and then drop
 privileges, use
 [`server::run_with_socket`](https://docs.rs/tftp-rs/latest/tftp_rs/server/fn.run_with_socket.html).
 
+Runnable examples cover the common setups:
+
+```bash
+cargo run --example serve_dir -- 127.0.0.1:6969 /srv/tftp         # serve a directory
+cargo run --example generated -- 127.0.0.1:6969                   # build files per request
+cargo run --example in_memory -- 127.0.0.1:6969                   # files and uploads in memory
+cargo run --example pre_bound_socket -- 127.0.0.1:6969 /srv/tftp  # pre-bound socket
+cargo run --example progress -- 127.0.0.1:6969 /srv/tftp 60       # progress, then stop after 60s
+cargo run --example hardened -- 192.0.2.1:69 /srv/tftp eth0       # locked-down, read-only
+```
+
 The quick start, examples and full API reference are on
 **[docs.rs/tftp-rs](https://docs.rs/tftp-rs)**.
 
@@ -282,6 +293,16 @@ src/
                        serving one directory
   http_server.rs       Optional HTTP file server (axum)
   ui.rs                TUI dashboard (ratatui + crossterm)
+examples/
+  serve_dir.rs         The smallest embedded server: one directory
+  generated.rs         A Handler that builds files per request, such as a
+                       per-client iPXE boot script
+  in_memory.rs         A Handler that keeps files and uploads in memory
+  pre_bound_socket.rs  Serving on a pre-bound socket: systemd socket
+                       activation, or binding and then dropping privileges
+  progress.rs          Following transfers through events, then a clean
+                       shutdown
+  hardened.rs          A locked-down, read-only production setup
 tests/
   integration.rs       End-to-end RRQ/WRQ integration tests including
                        blksize/tsize negotiation and block-number rollover
