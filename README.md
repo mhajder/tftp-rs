@@ -64,6 +64,7 @@ while it does.
 - **Interface discovery**: with a wildcard bind, displays the host's non-loopback addresses in the header (IPv4 for `0.0.0.0`, IPv4 and IPv6 for `::`) and refreshes them every 10 seconds; adding `--interface` narrows that to the named device's addresses, loopback included, because those are the ones the server answers on; with an explicit `--bind` it shows the one address in use
 - **Scrollable panels**: Tab to cycle focus between Shared Files, Active Transfers, and Logs panels; Up/Down to scroll
 - **HTTP file server**: optional HTTP server for browser-based directory browsing and file downloads (`--http-port`); uploads still in progress are neither listed nor served
+- **Headless mode**: without a terminal, as under systemd or in a container, it logs to stdout instead of drawing the dashboard (or force it with `--headless`), and shuts down cleanly on SIGTERM or Ctrl+C
 - **Log file export**: optionally write all logs to a file with `--log-file`
 
 ## 📡 Implemented RFCs
@@ -136,6 +137,9 @@ tftp-rs -d /srv/tftp -l /var/log/tftp.log
 # Enable HTTP file server alongside TFTP
 tftp-rs -d /srv/tftp --http-port 8080
 
+# Run as a service: log to stdout, no dashboard (automatic without a terminal)
+tftp-rs -d /srv/tftp --headless
+
 # Enable windowed transfers (RFC 7440) for faster throughput
 tftp-rs -d /srv/tftp -w 4
 
@@ -176,6 +180,7 @@ Options:
       --max-upload-size <BYTES>        Reject an upload past this size (0 = unlimited) [default: 0]
       --disable-read                   Reject all RRQ (download) requests
       --disable-write                  Reject all WRQ (upload) requests
+      --headless                       Log to stdout instead of drawing the dashboard (automatic without a terminal)
   -h, --help                           Print help
   -V, --version                        Print version
 ```
@@ -264,6 +269,7 @@ tests/
                        handling, option negotiation, retransmission budgets,
                        and the error replies a client is owed
   handler.rs           Serving from a custom Handler instead of a directory
+  headless.rs          The binary without a terminal: logging and SIGTERM
 ```
 
 ### Protocol Implementation

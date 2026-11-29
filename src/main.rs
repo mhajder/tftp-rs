@@ -2,14 +2,14 @@ mod http_server;
 mod ui;
 
 use std::fs::OpenOptions;
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, IsTerminal};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::{ArgAction, Parser};
 use crossterm::ExecutableCommand;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -114,6 +114,12 @@ struct Cli {
     /// Disable write (WRQ) requests. Only downloads will be accepted.
     #[arg(long)]
     disable_write: bool,
+
+    /// Run without the dashboard: print log lines to stdout, and stop on
+    /// SIGTERM or Ctrl+C. Chosen automatically when stdin or stdout is not a
+    /// terminal, as under systemd or in a container.
+    #[arg(long)]
+    headless: bool,
 }
 
 /// The server settings the command line asks for.
@@ -243,13 +249,18 @@ async fn main() -> Result<()> {
         })
     });
 
-    // ---------- TUI setup ----------
+    // The dashboard needs a terminal to draw on and one to read keys from.
+    // Without one, as under systemd or in a container, raw mode cannot even
+    // be turned on, and the only useful thing to do is log.
+    let no_terminal = !io::stdin().is_terminal() || !io::stdout().is_terminal();
+    let headless = cli.headless || no_terminal;
+
     // Listen first: once raw mode is on, a signal left to its default action
-    // would end the process with the terminal still in raw mode.
-    let terminate = listen_for_termination();
-    let terminal_guard = TerminalGuard::take()?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
+    // would end the process with the terminal still in raw mode. Without the
+    // dashboard there is no terminal to lose, and SIGHUP keeps whatever
+    // action it came with: `nohup` sets it to ignored so the server outlives
+    // the shell, and a handler here would override that.
+    let terminate = listen_for_termination(!headless);
 
     let mut app = App::new(
         cli.bind,
@@ -260,23 +271,42 @@ async fn main() -> Result<()> {
         log_writer,
     );
     app.online = true;
-    app.push_log("Starting tftp-rs...".into());
 
-    let result = run_tui(
-        &mut terminal,
-        &mut app,
-        &mut ev_rx,
-        &server_handle,
-        &terminate,
-    )
-    .await;
-
-    // Log shutdown before cleanup.
-    app.push_log("Shutting down...".into());
+    let result = if headless {
+        app.echo_logs();
+        app.push_log("Starting tftp-rs...".into());
+        if !cli.headless {
+            app.push_log("No terminal: running without the dashboard".into());
+        }
+        run_headless(
+            &mut app,
+            &mut ev_rx,
+            &server_handle,
+            http_handle.as_ref(),
+            &terminate,
+        )
+        .await
+    } else {
+        // ---------- TUI setup ----------
+        let terminal_guard = TerminalGuard::take()?;
+        let backend = CrosstermBackend::new(io::stdout());
+        let mut terminal = Terminal::new(backend)?;
+        app.push_log("Starting tftp-rs...".into());
+        let result = run_tui(
+            &mut terminal,
+            &mut app,
+            &mut ev_rx,
+            &server_handle,
+            &terminate,
+        )
+        .await;
+        drop(terminal_guard);
+        result
+    };
 
     // ---------- Cleanup ----------
+    app.push_log("Shutting down...".into());
     let _ = shutdown_tx.send(true);
-    drop(terminal_guard);
 
     // Give the servers a moment to shut down cleanly. One deadline covers
     // both: graceful HTTP shutdown waits for downloads in progress, and
@@ -295,6 +325,46 @@ async fn main() -> Result<()> {
     }
 
     result
+}
+
+/// The loop when running without the dashboard: log every server event
+/// until asked to stop.
+///
+/// A server that stops on its own, TFTP or HTTP, ends the process with an
+/// error. With no dashboard to show it offline, carrying on would leave a
+/// process that looks alive to its service manager while not serving what
+/// it was started for; exiting lets the manager notice and restart it.
+async fn run_headless(
+    app: &mut App,
+    ev_rx: &mut mpsc::UnboundedReceiver<ServerEvent>,
+    server_handle: &tokio::task::JoinHandle<()>,
+    http_handle: Option<&tokio::task::JoinHandle<()>>,
+    terminate: &AtomicBool,
+) -> Result<()> {
+    loop {
+        if terminate.load(Ordering::Relaxed) {
+            app.push_log("Stop requested by signal".into());
+            return Ok(());
+        }
+        let stopped = if server_handle.is_finished() {
+            Some("TFTP")
+        } else if http_handle.is_some_and(|h| h.is_finished()) {
+            Some("HTTP")
+        } else {
+            None
+        };
+        if let Some(which) = stopped {
+            // Whatever it logged on the way out says why.
+            while let Ok(ev) = ev_rx.try_recv() {
+                handle_server_event(app, ev);
+            }
+            return Err(anyhow!("the {which} server stopped"));
+        }
+        tokio::select! {
+            Some(ev) = ev_rx.recv() => handle_server_event(app, ev),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
 }
 
 /// Main TUI event loop.
@@ -382,10 +452,16 @@ async fn run_tui(
 /// until the user types `reset` blind.
 struct TerminalGuard;
 
+/// Whether the dashboard has the terminal, so there is something to restore.
+/// Writing the escape sequences anyway would put them into the log a
+/// service manager collects from a headless run.
+static TERMINAL_IN_USE: AtomicBool = AtomicBool::new(false);
+
 impl TerminalGuard {
     fn take() -> Result<Self> {
         install_panic_hook();
         enable_raw_mode()?;
+        TERMINAL_IN_USE.store(true, Ordering::SeqCst);
         // From here on, the guard puts back whatever was changed.
         let guard = Self;
         io::stdout().execute(EnterAlternateScreen)?;
@@ -399,10 +475,13 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Leave raw mode and the alternate screen. Safe to call more than once.
+/// Leave raw mode and the alternate screen, if the dashboard has them. Safe
+/// to call more than once, and from any thread.
 fn restore_terminal() {
-    let _ = disable_raw_mode();
-    let _ = io::stdout().execute(LeaveAlternateScreen);
+    if TERMINAL_IN_USE.swap(false, Ordering::SeqCst) {
+        let _ = disable_raw_mode();
+        let _ = io::stdout().execute(LeaveAlternateScreen);
+    }
 }
 
 /// Restore the terminal before a panic in the dashboard is reported.
@@ -444,10 +523,13 @@ fn install_panic_hook() {
 /// is the way out when the first one is not acted on, say because the
 /// dashboard is stuck writing to a stalled terminal: it puts the terminal
 /// back and exits on the spot.
-fn listen_for_termination() -> Arc<AtomicBool> {
+///
+/// `hangup` says whether SIGHUP is among them. Only the dashboard needs it:
+/// without one, SIGHUP is left as the process found it.
+fn listen_for_termination(hangup: bool) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     let set = Arc::clone(&flag);
-    tokio::spawn(termination_signals(move || {
+    tokio::spawn(termination_signals(hangup, move || {
         if set.swap(true, Ordering::Relaxed) {
             restore_terminal();
             eprintln!("tftp-rs: stopped by a second signal before shutting down cleanly");
@@ -462,12 +544,17 @@ fn listen_for_termination() -> Arc<AtomicBool> {
 /// that cannot be listened for keeps its default action.
 #[cfg(unix)]
 fn termination_signals(
+    hangup: bool,
     mut on_signal: impl FnMut() + Send + 'static,
 ) -> impl Future<Output = ()> + Send + 'static {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut terminate = signal(SignalKind::terminate()).ok();
-    let mut hangup = signal(SignalKind::hangup()).ok();
+    let mut hangup = if hangup {
+        signal(SignalKind::hangup()).ok()
+    } else {
+        None
+    };
     let mut interrupt = signal(SignalKind::interrupt()).ok();
     async move {
         loop {
@@ -484,6 +571,7 @@ fn termination_signals(
 
 #[cfg(windows)]
 fn termination_signals(
+    _hangup: bool,
     mut on_signal: impl FnMut() + Send + 'static,
 ) -> impl Future<Output = ()> + Send + 'static {
     use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
@@ -506,6 +594,7 @@ fn termination_signals(
 
 #[cfg(not(any(unix, windows)))]
 fn termination_signals(
+    _hangup: bool,
     _on_signal: impl FnMut() + Send + 'static,
 ) -> impl Future<Output = ()> + Send + 'static {
     std::future::pending()
@@ -561,7 +650,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn a_termination_signal_sets_the_stop_flag() {
-        let flag = listen_for_termination();
+        let flag = listen_for_termination(true);
         assert!(!flag.load(Ordering::Relaxed));
 
         // SIGHUP: the one of the three nothing else in a test run sends.

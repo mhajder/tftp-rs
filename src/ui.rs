@@ -58,6 +58,8 @@ pub struct App {
     tree_walk: Option<std::sync::mpsc::Receiver<Vec<TreeEntry>>>,
     last_ip_refresh: Instant,
     log_writer: Option<BufWriter<File>>,
+    /// Also print every log line to stdout. See [`App::echo_logs`].
+    echo_logs: bool,
 }
 
 impl App {
@@ -101,6 +103,7 @@ impl App {
             tree_walk: None,
             last_ip_refresh: Instant::now(),
             log_writer,
+            echo_logs: false,
         }
     }
 
@@ -156,6 +159,12 @@ impl App {
         }
     }
 
+    /// Print every log line to stdout as well, for running without the
+    /// dashboard, where stdout is the log a service manager collects.
+    pub fn echo_logs(&mut self) {
+        self.echo_logs = true;
+    }
+
     pub fn push_log(&mut self, msg: String) {
         let ts = timestamp_now();
         // The last place a log line can still be made of more than one line.
@@ -167,6 +176,12 @@ impl App {
         if let Some(ref mut w) = self.log_writer {
             let _ = writeln!(w, "{line}");
             let _ = w.flush();
+        }
+        // Not println!, which panics once whatever reads stdout has gone.
+        if self.echo_logs {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
         }
 
         self.logs.push_back(line);
