@@ -6,7 +6,7 @@ use anyhow::Result;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
@@ -73,6 +73,17 @@ async fn serve_path(
     let _ = state.tx.send(ServerEvent::Log(single_line(&format!(
         "{addr}: HTTP {method} /{stripped}"
     ))));
+
+    // Read-only: anything other than fetching is refused rather than answered
+    // as a GET. hyper drops the body of a HEAD response by itself.
+    if method != Method::GET && method != Method::HEAD {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, HEAD")],
+            "Method not allowed",
+        )
+            .into_response();
+    }
 
     // Root directory listing.
     if stripped.is_empty() {
@@ -359,7 +370,12 @@ mod tests {
     }
 
     async fn get(dir: &Path, path: &str) -> Response {
+        send(dir, Method::GET, path).await
+    }
+
+    async fn send(dir: &Path, method: Method, path: &str) -> Response {
         let request = Request::builder()
+            .method(method)
             .uri(path)
             .body(Body::empty())
             .expect("request");
@@ -369,6 +385,29 @@ mod tests {
             request,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn only_get_and_head_are_answered() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(dir.path().join("fw.bin"), b"firmware").expect("test file");
+
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+            for path in ["/", "/fw.bin"] {
+                let response = send(dir.path(), method.clone(), path).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{method} {path}"
+                );
+                assert_eq!(response.headers()[header::ALLOW], "GET, HEAD");
+            }
+        }
+
+        for method in [Method::GET, Method::HEAD] {
+            let response = send(dir.path(), method.clone(), "/fw.bin").await;
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+        }
     }
 
     #[test]
