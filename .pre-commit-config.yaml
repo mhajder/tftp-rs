@@ -40,6 +40,13 @@ repos:
       - id: cargo-sort
         args: [ --check ]
 
+  - repo: https://github.com/EmbarkStudios/cargo-deny
+    rev: 0.22.2
+    hooks:
+      - id: cargo-deny
+        args: [ --all-features, check, licenses, bans, sources ]
+        always_run: true
+
   - repo: local
     hooks:
       - id: cargo-fmt
