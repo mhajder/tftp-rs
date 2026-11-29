@@ -474,6 +474,7 @@ fn bind_raw_udp_socket(
         socket2::Domain::IPV4
     };
     let raw = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    serve_both_families_on_wildcard(&raw, local_addr);
 
     if let Some(buffer_size) = buffer_size {
         let _ = raw.set_send_buffer_size(buffer_size);
@@ -487,6 +488,21 @@ fn bind_raw_udp_socket(
     raw.bind(&local_addr.into())?;
 
     Ok(raw)
+}
+
+/// Have an IPv6 wildcard socket (`[::]`) take IPv4 traffic as well.
+///
+/// Whether it does by default is up to the operating system: Linux and macOS
+/// say yes, Windows and the BSDs no, and Linux follows a sysctl. Left to
+/// that, `--bind ::` would serve IPv4 clients on one host and silently not on
+/// another. The transfer sockets inherit the listener's address, so they
+/// need it too, or a transfer to an IPv4 client could not even be connected.
+/// Where dual-stack does not exist at all, as on OpenBSD, the call fails and
+/// the socket stays IPv6 only.
+fn serve_both_families_on_wildcard(socket: &socket2::Socket, addr: SocketAddr) {
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        let _ = socket.set_only_v6(false);
+    }
 }
 
 /// Create a listening TCP socket on one local address, optionally constrained
@@ -510,6 +526,7 @@ pub fn bind_tcp_listener(
         socket2::Domain::IPV4
     };
     let raw = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    serve_both_families_on_wildcard(&raw, addr);
     // Matches what std does for `TcpListener::bind`. On Windows SO_REUSEADDR
     // lets an unrelated process bind an address already in use and steal
     // connections, so it is deliberately left off there.
@@ -2943,6 +2960,19 @@ mod tests {
         assert!(sanitize_path(dir.path(), "sub/C:fw.bin").is_err());
         assert!(sanitize_path(dir.path(), "fw.bin:hidden").is_err());
         assert!(sanitize_path(dir.path(), "fw.bin::$DATA").is_err());
+    }
+
+    // OpenBSD has no dual-stack sockets: there `[::]` stays IPv6 only.
+    #[cfg(not(target_os = "openbsd"))]
+    #[test]
+    fn an_ipv6_wildcard_takes_ipv4_traffic_too() {
+        let wildcard = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+        let Ok(udp) = bind_raw_udp_socket(wildcard, None, None) else {
+            return; // No IPv6 on this host.
+        };
+        assert!(!udp.only_v6().expect("IPV6_V6ONLY"));
+        let tcp: socket2::Socket = bind_tcp_listener(wildcard, None).expect("listener").into();
+        assert!(!tcp.only_v6().expect("IPV6_V6ONLY"));
     }
 
     #[test]

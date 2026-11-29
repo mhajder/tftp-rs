@@ -196,6 +196,11 @@ replies leave from the address the client contacted, which is what multi-homed
 hosts and VPN setups need. Embedders can enforce that with
 `server::validate_bind_addr`.
 
+`--bind ::` serves IPv4 clients as well as IPv6 ones on every platform, so it
+also takes the IPv4 port: another service already on `0.0.0.0` with the same
+port makes startup fail. Windows and the BSDs would otherwise leave an IPv6
+wildcard socket IPv6 only.
+
 With `--interface`, an `--http-bind` address has to be one of that
 interface's addresses (or a wildcard). Any other address could never be
 reached, so startup refuses it.

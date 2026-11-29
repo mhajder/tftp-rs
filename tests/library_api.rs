@@ -2247,3 +2247,68 @@ async fn an_upload_tsize_that_is_not_a_size_is_not_echoed() {
     shutdown_tx.send(true).expect("shutdown signal");
     server.await.expect("server task").expect("server result");
 }
+
+// OpenBSD has no dual-stack sockets: there `[::]` stays IPv6 only.
+#[cfg(not(target_os = "openbsd"))]
+#[tokio::test]
+async fn an_ipv6_wildcard_listener_serves_ipv4_clients() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    tokio::fs::write(dir.path().join("hello.txt"), b"dual stack")
+        .await
+        .expect("test file");
+
+    let (events, mut event_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_dir = dir.path().to_path_buf();
+    let server = tokio::spawn(async move {
+        run(
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+            server_dir,
+            events,
+            shutdown_rx,
+            ServerConfig::default(),
+        )
+        .await
+    });
+    let port = match tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match event_rx.recv().await {
+                Some(ServerEvent::Log(line)) if line.starts_with("Listening on ") => {
+                    break Some(line);
+                }
+                Some(_) => {}
+                None => break None,
+            }
+        }
+    })
+    .await
+    .expect("server startup")
+    {
+        Some(line) => line
+            .trim_start_matches("Listening on ")
+            .split(' ')
+            .next()
+            .and_then(|a| a.parse::<SocketAddr>().ok())
+            .expect("listener address")
+            .port(),
+        // No IPv6 on this host: the server could not bind at all.
+        None => return,
+    };
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client socket");
+    client
+        .send_to(&rrq("hello.txt"), SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .expect("RRQ");
+    let (packet, transfer) = recv(&client).await;
+    assert_eq!((opcode(&packet), block(&packet)), (3, 1), "expected DATA 1");
+    assert_eq!(&packet[4..], b"dual stack");
+    assert!(transfer.is_ipv4(), "{transfer}");
+    client
+        .send_to(&common::ack(1), transfer)
+        .await
+        .expect("ACK");
+
+    shutdown_tx.send(true).expect("shutdown signal");
+    server.await.expect("server task").expect("server result");
+}
