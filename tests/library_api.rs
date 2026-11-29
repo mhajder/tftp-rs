@@ -2163,3 +2163,55 @@ async fn a_trailing_netascii_cr_cannot_carry_an_upload_past_the_limit() {
     server.await.expect("server task").expect("server result");
     assert!(!dir.path().join("cr.txt").exists());
 }
+
+#[tokio::test]
+async fn a_block_longer_than_negotiated_is_refused() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let (address, shutdown_tx, server, _events) = start(dir.path(), ServerConfig::default()).await;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client socket");
+    client
+        .send_to(&request(2, "big.bin", "octet", &[]), address)
+        .await
+        .expect("WRQ");
+    let (ack0, transfer) = recv(&client).await;
+    assert_eq!((opcode(&ack0), block(&ack0)), (4, 0));
+
+    send_data(&client, transfer, 1, &[7_u8; 600]).await;
+    let (packet, _) = recv(&client).await;
+    assert_eq!(opcode(&packet), 5, "expected ERROR");
+    assert_eq!(block(&packet), 4, "expected illegal TFTP operation");
+
+    shutdown_tx.send(true).expect("shutdown signal");
+    server.await.expect("server task").expect("server result");
+    assert!(!dir.path().join("big.bin").exists());
+}
+
+#[tokio::test]
+async fn a_windowed_block_longer_than_negotiated_is_refused() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let config = ServerConfig {
+        max_window_size: 4,
+        ..ServerConfig::default()
+    };
+    let (address, shutdown_tx, server, _events) = start(dir.path(), config).await;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client socket");
+    client
+        .send_to(
+            &wrq_with_options("big.bin", &[("windowsize", "4")]),
+            address,
+        )
+        .await
+        .expect("WRQ");
+    let (oack, transfer) = recv(&client).await;
+    assert_eq!(opcode(&oack), 6, "expected an OACK");
+
+    send_data(&client, transfer, 1, &[7_u8; 600]).await;
+    let (packet, _) = recv(&client).await;
+    assert_eq!(opcode(&packet), 5, "expected ERROR");
+    assert_eq!(block(&packet), 4, "expected illegal TFTP operation");
+
+    shutdown_tx.send(true).expect("shutdown signal");
+    server.await.expect("server task").expect("server result");
+}

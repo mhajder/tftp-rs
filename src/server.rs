@@ -2162,6 +2162,8 @@ async fn handle_wrq<H: Handler>(
                         };
                         match pkt {
                             Packet::DATA { block_num, data } if block_num == expected_block => {
+                                refuse_oversized_block(&sock, block_num, data.len(), blksize)
+                                    .await?;
                                 let is_last = data.len() < blksize;
                                 window_data.push((block_num, data));
                                 received_any = true;
@@ -2307,6 +2309,8 @@ async fn handle_wrq<H: Handler>(
                         };
                         match pkt {
                             Packet::DATA { block_num, data } if block_num == expected_block => {
+                                refuse_oversized_block(&sock, block_num, data.len(), blksize)
+                                    .await?;
                                 data_payload = data;
                                 received_any = true;
                                 break;
@@ -2533,6 +2537,27 @@ async fn reported<T>(
     };
     send_transfer_error(sock, code, reply).await;
     Err(error)
+}
+
+/// Refuse a DATA block longer than the negotiated block size.
+///
+/// A full block is exactly `blksize` bytes, and only a shorter one ends the
+/// transfer, so a longer one is not a block of this transfer at all.
+/// Accepted, it would be stored whole and taken for a full block. The error
+/// goes out on the transfer's own socket, as in [`refuse_oversized_upload`].
+async fn refuse_oversized_block(
+    sock: &UdpSocket,
+    block_num: u16,
+    len: usize,
+    blksize: usize,
+) -> Result<()> {
+    if len <= blksize {
+        return Ok(());
+    }
+    send_transfer_error(sock, 4, "Illegal TFTP operation").await;
+    Err(anyhow!(
+        "block {block_num} carries {len} bytes, more than the negotiated {blksize}"
+    ))
 }
 
 /// Stop an upload that has grown past the configured ceiling.
