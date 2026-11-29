@@ -338,10 +338,8 @@ fn detect_max_blksize() -> usize {
         match sock.send_to(&buf[..size], &dest) {
             Ok(_) => return size.saturating_sub(4),
             Err(e) => {
-                let raw = e.raw_os_error().unwrap_or(0);
-                // EMSGSIZE (40 macOS, 90 Linux) or ENOBUFS (55 macOS)
-                // → datagram is too large, try smaller.
-                if raw == 40 || raw == 55 || raw == 90 {
+                // The datagram is too large: try smaller.
+                if is_too_large_to_send(&e) {
                     continue;
                 }
                 // Any other error (e.g. ECONNREFUSED) means the kernel
@@ -352,6 +350,36 @@ fn detect_max_blksize() -> usize {
     }
 
     BLOCK_SIZE
+}
+
+/// Whether a send failed because the datagram is too large: EMSGSIZE, or on
+/// macOS and the BSDs ENOBUFS, which they report for a datagram above the
+/// send buffer.
+///
+/// Elsewhere ENOBUFS only means the queue is momentarily full. Taken for a
+/// size limit there, one at startup would cache a smaller block size for as
+/// long as the process runs.
+fn is_too_large_to_send(error: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const EMSGSIZE: i32 = libc::EMSGSIZE;
+    #[cfg(target_os = "android")]
+    const EMSGSIZE: i32 = 90; // as on Linux
+    #[cfg(windows)]
+    const EMSGSIZE: i32 = 10040; // WSAEMSGSIZE
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    )))]
+    const EMSGSIZE: i32 = 40; // the BSDs
+    const BUFFER_FULL_MEANS_TOO_LARGE: bool = cfg!(not(any(
+        target_os = "linux",
+        target_os = "android",
+        windows
+    )));
+    error.raw_os_error() == Some(EMSGSIZE)
+        || (BUFFER_FULL_MEANS_TOO_LARGE && is_no_buffer_space(error))
 }
 
 /// Return the maximum blksize the OS can send in one UDP datagram.
@@ -382,9 +410,16 @@ const ENOBUFS_MAX_RETRIES: u32 = 50;
 fn is_no_buffer_space(error: &std::io::Error) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     const ENOBUFS: i32 = libc::ENOBUFS;
+    #[cfg(target_os = "android")]
+    const ENOBUFS: i32 = 105; // as on Linux
     #[cfg(windows)]
     const ENOBUFS: i32 = 10055;
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    )))]
     const ENOBUFS: i32 = 55;
     error.raw_os_error() == Some(ENOBUFS)
 }
@@ -2853,6 +2888,32 @@ mod tests {
             ..slow
         };
         assert_eq!(timeout_option("15", &slow_refused), None);
+    }
+
+    #[test]
+    fn a_datagram_too_large_is_recognised() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (too_large, refused) = (libc::EMSGSIZE, libc::ECONNREFUSED);
+        #[cfg(windows)]
+        let (too_large, refused) = (10040, 10061);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            assert!(is_too_large_to_send(&std::io::Error::from_raw_os_error(
+                too_large
+            )));
+            assert!(!is_too_large_to_send(&std::io::Error::from_raw_os_error(
+                refused
+            )));
+        }
+        // A full queue is a size limit only on macOS.
+        #[cfg(target_os = "macos")]
+        assert!(is_too_large_to_send(&std::io::Error::from_raw_os_error(
+            libc::ENOBUFS
+        )));
+        #[cfg(target_os = "linux")]
+        assert!(!is_too_large_to_send(&std::io::Error::from_raw_os_error(
+            libc::ENOBUFS
+        )));
     }
 
     #[test]
