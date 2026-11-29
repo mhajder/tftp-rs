@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, watch};
 use tokio_util::io::ReaderStream;
 
@@ -74,6 +74,15 @@ async fn serve_path(
     // The request path is decoded above, so %0A is a real newline by now and
     // would split this entry in two in the log file.
     let method = request.method().clone();
+    let range = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let if_range = request
+        .headers()
+        .get(header::IF_RANGE)
+        .map(|value| value.to_str().map(str::to_owned));
     let _ = state.tx.send(ServerEvent::Log(single_line(&format!(
         "{addr}: HTTP {method} /{stripped}"
     ))));
@@ -136,7 +145,7 @@ async fn serve_path(
         };
 
         // Stream the file instead of loading it all into memory.
-        let file = match tokio::fs::File::open(&resolved).await {
+        let mut file = match tokio::fs::File::open(&resolved).await {
             Ok(f) => f,
             Err(_) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file").into_response();
@@ -145,24 +154,158 @@ async fn serve_path(
         // The length is taken from the open file and the body is held to it.
         // The file can be replaced or grow at any moment, and a body longer
         // than the content-length already sent makes hyper abort the response.
-        let Ok(file_size) = file.metadata().await.map(|m| m.len()) else {
+        let Ok(file_metadata) = file.metadata().await else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file").into_response();
         };
-        let stream = ReaderStream::new(file.take(file_size));
+        let file_size = file_metadata.len();
+        // Without a validator a client resuming a download cannot tell that
+        // the file was replaced over TFTP in between, and would splice the
+        // tail of the new file onto the head of the old one.
+        let etag = entity_tag(&file_metadata);
+        // A conditional range is honoured only when the validator it names
+        // is this file's, compared strongly; otherwise the whole file goes
+        // out, as RFC 9110 section 13.1.5 has it.
+        let range = match if_range {
+            None => range,
+            Some(Ok(value)) if etag.as_deref() == Some(value.trim()) => range,
+            Some(_) => None,
+        };
+
+        // A byte range lets an interrupted download of a large image resume
+        // where it stopped instead of starting over.
+        let (status, start, length) = match range
+            .as_deref()
+            .map_or(ByteRange::Whole, |r| parse_range(r, file_size))
+        {
+            ByteRange::Whole => (StatusCode::OK, 0, file_size),
+            ByteRange::Part { start, end } => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
+            ByteRange::Unsatisfiable => {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [
+                        (header::CONTENT_RANGE, format!("bytes */{file_size}")),
+                        (header::ACCEPT_RANGES, "bytes".to_string()),
+                    ],
+                    "Range not satisfiable",
+                )
+                    .into_response();
+            }
+        };
+        if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file").into_response();
+        }
+        let stream = ReaderStream::new(file.take(length));
         let body = Body::from_stream(stream);
 
-        (
+        let mut response = (
+            status,
             [
-                ("content-type", ct.to_string()),
-                ("content-length", file_size.to_string()),
-                ("content-disposition", disposition),
-                ("x-content-type-options", "nosniff".to_string()),
+                (header::CONTENT_TYPE, ct.to_string()),
+                (header::CONTENT_LENGTH, length.to_string()),
+                (header::CONTENT_DISPOSITION, disposition),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
             ],
             body,
         )
-            .into_response()
+            .into_response();
+        if let Some(value) = etag.and_then(|etag| etag.parse().ok()) {
+            response.headers_mut().insert(header::ETAG, value);
+        }
+        if status == StatusCode::PARTIAL_CONTENT {
+            let content_range = format!("bytes {start}-{}/{file_size}", start + length - 1);
+            if let Ok(value) = content_range.parse() {
+                response.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+        }
+        response
     } else {
         (StatusCode::NOT_FOUND, "Not found").into_response()
+    }
+}
+
+/// A strong entity tag for a file as it is now, from its size and
+/// modification time, or `None` where the platform gives no time.
+fn entity_tag(metadata: &std::fs::Metadata) -> Option<String> {
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!(
+        "\"{:x}-{:x}\"",
+        metadata.len(),
+        modified.as_nanos()
+    ))
+}
+
+/// What a `Range` header asks of a file of a given size.
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRange {
+    /// No usable range: send the whole file. Covers a header that is not
+    /// understood and one asking for several ranges, which a server may
+    /// answer in full (RFC 9110 section 14.2).
+    Whole,
+    /// Bytes `start` to `end`, both included.
+    Part { start: u64, end: u64 },
+    /// A range that starts past the end of the file.
+    Unsatisfiable,
+}
+
+/// Read a `Range` header: `bytes=a-b`, `bytes=a-` or `bytes=-n`.
+fn parse_range(header: &str, size: u64) -> ByteRange {
+    let Some((unit, spec)) = header.trim().split_once('=') else {
+        return ByteRange::Whole;
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") || spec.contains(',') {
+        return ByteRange::Whole;
+    }
+    let Some((first, last)) = spec.split_once('-') else {
+        return ByteRange::Whole;
+    };
+    let (first, last) = (first.trim(), last.trim());
+    // Digits only: u64::from_str would also take a leading '+'. A number
+    // too big for u64 is still a valid one, and past the end of any file.
+    let number = |s: &str| {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            None
+        } else {
+            Some(s.parse::<u64>().unwrap_or(u64::MAX))
+        }
+    };
+
+    if first.is_empty() {
+        // bytes=-n: the last n bytes.
+        let Some(suffix) = number(last) else {
+            return ByteRange::Whole;
+        };
+        if suffix == 0 || size == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Part {
+            start: size.saturating_sub(suffix),
+            end: size - 1,
+        };
+    }
+
+    // bytes=a- or bytes=a-b.
+    let Some(start) = number(first) else {
+        return ByteRange::Whole;
+    };
+    let end = if last.is_empty() {
+        None
+    } else {
+        match number(last) {
+            Some(end) if end >= start => Some(end),
+            _ => return ByteRange::Whole,
+        }
+    };
+    if start >= size {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Part {
+        start,
+        end: end.map_or(size - 1, |end| end.min(size - 1)),
     }
 }
 
@@ -464,6 +607,111 @@ mod tests {
             let response = send(dir.path(), method.clone(), "/fw.bin").await;
             assert_eq!(response.status(), StatusCode::OK, "{method}");
         }
+    }
+
+    #[test]
+    fn ranges_are_read_as_rfc_9110_has_them() {
+        let part = |start, end| ByteRange::Part { start, end };
+        assert_eq!(parse_range("bytes=0-99", 1000), part(0, 99));
+        assert_eq!(parse_range("bytes=500-", 1000), part(500, 999));
+        assert_eq!(parse_range("bytes=-100", 1000), part(900, 999));
+        assert_eq!(parse_range("bytes=900-5000", 1000), part(900, 999));
+        assert_eq!(parse_range("bytes=-5000", 1000), part(0, 999));
+        assert_eq!(parse_range("Bytes = 1-2", 1000), part(1, 2));
+
+        assert_eq!(parse_range("bytes=1000-", 1000), ByteRange::Unsatisfiable);
+        assert_eq!(parse_range("bytes=-0", 1000), ByteRange::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-", 0), ByteRange::Unsatisfiable);
+        assert_eq!(
+            parse_range("bytes=99999999999999999999-", 1000),
+            ByteRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_range("bytes=0-99999999999999999999", 1000),
+            part(0, 999)
+        );
+        assert_eq!(
+            parse_range("bytes=-99999999999999999999", 1000),
+            part(0, 999)
+        );
+
+        // Not understood, or more than one range: the whole file.
+        for header in [
+            "bytes=0-1,5-6",
+            "items=0-1",
+            "bytes=5-1",
+            "bytes=a-b",
+            "bytes=+1-2",
+            "bytes=-",
+            "bytes",
+        ] {
+            assert_eq!(parse_range(header, 1000), ByteRange::Whole, "{header}");
+        }
+    }
+
+    async fn ranged(dir: &Path, range: &str, if_range: Option<&str>) -> Response {
+        let mut request = Request::builder()
+            .uri("/fw.bin")
+            .header(header::RANGE, range);
+        if let Some(value) = if_range {
+            request = request.header(header::IF_RANGE, value);
+        }
+        serve_path(
+            State(state(dir)),
+            ConnectInfo("127.0.0.1:1".parse().expect("address")),
+            request.body(Body::empty()).expect("request"),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_range_request_gets_just_those_bytes() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(dir.path().join("fw.bin"), b"0123456789").expect("test file");
+
+        let response = ranged(dir.path(), "bytes=2-4", None).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 2-4/10");
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "3");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(&body[..], b"234");
+
+        let tail = ranged(dir.path(), "bytes=-3", None).await;
+        let body = axum::body::to_bytes(tail.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(&body[..], b"789");
+
+        let past = ranged(dir.path(), "bytes=10-", None).await;
+        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(past.headers()[header::CONTENT_RANGE], "bytes */10");
+
+        // Conditional on a validator that is not this file's: the whole file.
+        let conditional = ranged(dir.path(), "bytes=2-4", Some("\"abc\"")).await;
+        assert_eq!(conditional.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(conditional.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(&body[..], b"0123456789");
+
+        let whole = get(dir.path(), "/fw.bin").await;
+        assert_eq!(whole.status(), StatusCode::OK);
+        assert_eq!(whole.headers()[header::ACCEPT_RANGES], "bytes");
+        let etag = whole.headers()[header::ETAG]
+            .to_str()
+            .expect("ETag")
+            .to_owned();
+
+        // Conditional on the file's own validator: just the range.
+        let resumed = ranged(dir.path(), "bytes=2-4", Some(&etag)).await;
+        assert_eq!(resumed.status(), StatusCode::PARTIAL_CONTENT);
+
+        // Once the file is replaced, the old validator no longer matches.
+        std::fs::write(dir.path().join("fw.bin"), b"replaced file").expect("test file");
+        let stale = ranged(dir.path(), "bytes=2-4", Some(&etag)).await;
+        assert_eq!(stale.status(), StatusCode::OK);
     }
 
     #[test]
