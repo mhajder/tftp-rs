@@ -2396,6 +2396,7 @@ async fn handle_wrq<H: Handler>(
         if !tail.is_empty() {
             stored(&sock, filename, catch_panic(writer.write_all(&tail)).await).await?;
             transferred += tail.len() as u64;
+            refuse_oversized_upload(&sock, transferred, config.max_upload_bytes).await?;
         }
     }
 

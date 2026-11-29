@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, watch};
 mod common;
 
 use common::{
-    expect_ack, receive_blocks, rrq, rrq_with_options, send_data, start, wait_until_listening,
-    wrq_with_options,
+    block, expect_ack, opcode, receive_blocks, recv, request, rrq, rrq_with_options, send_data,
+    start, wait_until_listening, wrq_with_options,
 };
 
 #[test]
@@ -2129,4 +2129,37 @@ async fn a_staging_name_can_be_neither_read_nor_written() {
 
     shutdown_tx.send(true).expect("shutdown signal");
     server.await.expect("server task").expect("server result");
+}
+
+#[tokio::test]
+async fn a_trailing_netascii_cr_cannot_carry_an_upload_past_the_limit() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let config = ServerConfig {
+        max_upload_bytes: 4,
+        ..ServerConfig::default()
+    };
+    let (address, shutdown_tx, server, _events) = start(dir.path(), config).await;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client socket");
+    client
+        .send_to(&request(2, "cr.txt", "netascii", &[]), address)
+        .await
+        .expect("WRQ");
+    let (ack0, transfer) = recv(&client).await;
+    assert_eq!((opcode(&ack0), block(&ack0)), (4, 0));
+
+    // Four bytes, then a CR the decoder holds back until the transfer ends:
+    // five bytes stored against a limit of four.
+    send_data(&client, transfer, 1, b"abcd\r").await;
+    let (packet, _) = recv(&client).await;
+    assert_eq!(opcode(&packet), 5, "expected ERROR, not the final ACK");
+    assert_eq!(
+        block(&packet),
+        3,
+        "expected disk full or allocation exceeded"
+    );
+
+    shutdown_tx.send(true).expect("shutdown signal");
+    server.await.expect("server task").expect("server result");
+    assert!(!dir.path().join("cr.txt").exists());
 }
