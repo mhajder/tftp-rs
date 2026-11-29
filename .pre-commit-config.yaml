@@ -34,6 +34,12 @@ repos:
       - id: typos
         args: [ --hidden, --no-ignore, --force-exclude ]
 
+  - repo: https://github.com/DevinR528/cargo-sort
+    rev: v2.1.5
+    hooks:
+      - id: cargo-sort
+        args: [ --check ]
+
   - repo: local
     hooks:
       - id: cargo-fmt
