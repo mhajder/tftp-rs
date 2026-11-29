@@ -49,7 +49,13 @@ pub struct App {
     pub quit_selection: bool,
     pub interface_ips: Vec<String>,
     file_tree: Vec<TreeEntry>,
+    /// Whether a walk has finished yet, so an empty `file_tree` can be told
+    /// apart from one not read yet.
+    tree_loaded: bool,
+    /// When the last walk of the shared-files tree finished.
     last_tree_refresh: Instant,
+    /// The walk in progress, if any. See [`App::refresh_tree_if_needed`].
+    tree_walk: Option<std::sync::mpsc::Receiver<Vec<TreeEntry>>>,
     last_ip_refresh: Instant,
     log_writer: Option<BufWriter<File>>,
 }
@@ -71,7 +77,6 @@ impl App {
         } else {
             Vec::new()
         };
-        let dir_for_tree = dir.clone();
         Self {
             bind,
             interface,
@@ -88,9 +93,12 @@ impl App {
             show_quit_dialog: false,
             quit_selection: false,
             interface_ips,
-            file_tree: build_tree(&dir_for_tree),
-            // Far enough back that the first frame redraws with fresh data.
+            // Empty until the first walk, which the first frame starts.
+            file_tree: Vec::new(),
+            tree_loaded: false,
+            // Far enough back that the first frame starts a walk.
             last_tree_refresh: Instant::now() - TREE_REFRESH_INTERVAL,
+            tree_walk: None,
             last_ip_refresh: Instant::now(),
             log_writer,
         }
@@ -101,10 +109,43 @@ impl App {
     /// The walk reads every directory under the served root and stats every
     /// entry. Doing that per frame means ten full traversals a second, of a
     /// tree anyone with write access can grow.
+    ///
+    /// It runs on a thread of its own, and this only collects the result. On
+    /// a slow or network-mounted directory a walk can take seconds, and run
+    /// here it would freeze the dashboard for that long: no redraws, no keys,
+    /// no log lines. Only one walk runs at a time, and the interval counts
+    /// from when the last one finished, so a slow directory is not walked
+    /// back to back.
     fn refresh_tree_if_needed(&mut self) {
+        if let Some(walk) = &self.tree_walk {
+            match walk.try_recv() {
+                Ok(tree) => {
+                    self.file_tree = tree;
+                    self.tree_loaded = true;
+                    self.last_tree_refresh = Instant::now();
+                    self.tree_walk = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                // The walk panicked. Keep the old tree and try again later.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.last_tree_refresh = Instant::now();
+                    self.tree_walk = None;
+                }
+            }
+        }
         if self.last_tree_refresh.elapsed() >= TREE_REFRESH_INTERVAL {
-            self.file_tree = build_tree(&self.dir);
-            self.last_tree_refresh = Instant::now();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let dir = self.dir.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tree-walk".into())
+                .spawn(move || {
+                    let _ = tx.send(build_tree(&dir));
+                });
+            match spawned {
+                Ok(_) => self.tree_walk = Some(rx),
+                // No thread to be had right now: try again next interval.
+                Err(_) => self.last_tree_refresh = Instant::now(),
+            }
         }
     }
 
@@ -495,7 +536,9 @@ fn draw_middle(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_shared_files(f: &mut Frame, app: &mut App, area: Rect) {
     app.refresh_tree_if_needed();
     let tree = &app.file_tree;
-    let items: Vec<ListItem> = if tree.is_empty() {
+    let items: Vec<ListItem> = if !app.tree_loaded {
+        vec![ListItem::new(" (reading directory...)")]
+    } else if tree.is_empty() {
         vec![ListItem::new(" (empty directory)")]
     } else {
         tree.iter()
@@ -805,6 +848,42 @@ mod tests {
     fn interface_match_accepts_the_device_and_its_aliases() {
         assert!(interface_matches("eth0", "eth0"));
         assert!(interface_matches("eth0:1", "eth0"));
+    }
+
+    fn app_for(dir: &Path) -> App {
+        App::new(
+            "127.0.0.1".parse().expect("address"),
+            None,
+            69,
+            None,
+            dir.to_path_buf(),
+            None,
+        )
+    }
+
+    #[test]
+    fn the_tree_is_walked_off_the_drawing_thread() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(dir.path().join("fw.bin"), b"firmware").expect("test file");
+        let mut app = app_for(dir.path());
+        assert!(app.file_tree.is_empty(), "nothing is walked up front");
+
+        // The first call starts a walk and returns without waiting for it.
+        app.refresh_tree_if_needed();
+        assert!(app.tree_walk.is_some());
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while app.file_tree.is_empty() {
+            assert!(Instant::now() < deadline, "the walk never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.refresh_tree_if_needed();
+        }
+        assert_eq!(app.file_tree.len(), 1);
+
+        // Fresh again, so no new walk starts until the interval has passed.
+        assert!(app.tree_walk.is_none());
+        app.refresh_tree_if_needed();
+        assert!(app.tree_walk.is_none());
     }
 
     #[test]
