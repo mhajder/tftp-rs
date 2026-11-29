@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -167,25 +167,37 @@ impl App {
     }
 
     pub fn push_log(&mut self, msg: String) {
-        let ts = timestamp_now();
+        // Not ZonedDateTime::now(), which panics on a clock outside the years
+        // jiff can represent: a bad clock should give a wrong stamp, not take
+        // the server down.
+        let now = jiff::Timestamp::try_from(std::time::SystemTime::now())
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
         // The last place a log line can still be made of more than one line.
         // Messages from the server arrive escaped already, but the dashboard
         // also builds its own out of a transfer's filename, which is whatever
         // the client asked for.
-        let line = format!("{ts} {}", single_line(&msg));
+        let msg = single_line(&msg);
 
-        if let Some(ref mut w) = self.log_writer {
-            let _ = writeln!(w, "{line}");
-            let _ = w.flush();
-        }
-        // Not println!, which panics once whatever reads stdout has gone.
-        if self.echo_logs {
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{line}");
-            let _ = out.flush();
+        // What is kept, in the log file or by whatever collects stdout, gets
+        // the full date and offset: it is read later, maybe days later and
+        // somewhere else. The dashboard is read now, so the time of day does.
+        if self.log_writer.is_some() || self.echo_logs {
+            let line = format!("{} {msg}", log_timestamp(&now));
+            if let Some(ref mut w) = self.log_writer {
+                let _ = writeln!(w, "{line}");
+                let _ = w.flush();
+            }
+            // Not println!, which panics once whatever reads stdout has gone.
+            if self.echo_logs {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            }
         }
 
-        self.logs.push_back(line);
+        self.logs
+            .push_back(format!("{} {msg}", screen_timestamp(&now)));
         // One line per request, and a served directory is reachable by anyone
         // who can open a socket, so the buffer has to have an end. The file
         // written by --log-file keeps the full history.
@@ -247,15 +259,17 @@ impl App {
 // Timestamp helper
 // ---------------------------------------------------------------------------
 
-fn timestamp_now() -> String {
-    let dur = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = dur.as_secs();
-    let h = (secs / 3600) % 24;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("[{h:02}:{m:02}:{s:02}]")
+/// The time of day for a line on the dashboard, in local time: `[09:30:00]`.
+fn screen_timestamp(at: &jiff::ZonedDateTime) -> String {
+    at.strftime("[%H:%M:%S]").to_string()
+}
+
+/// The moment for a line that is kept: RFC 3339 with the UTC offset, so it
+/// reads the same wherever and whenever the log is opened. One moment comes
+/// out as `2025-07-04T09:30:00+02:00` in Berlin, `2025-07-04T07:30:00+00:00`
+/// in UTC and `2025-07-04T03:30:00-04:00` in New York.
+fn log_timestamp(at: &jiff::ZonedDateTime) -> String {
+    at.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -959,6 +973,41 @@ mod tests {
         assert!(screen.contains(&single_line(requested)), "{screen}");
         if let Some(name) = on_disk {
             assert!(screen.contains(&single_line(name)), "{screen}");
+        }
+    }
+
+    #[test]
+    fn sizes_and_timestamps_are_formatted_for_people() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(1023), "1023 B");
+        assert_eq!(human_bytes(1024), "1.0 KB");
+        assert_eq!(human_bytes(1536 * 1024), "1.5 MB");
+        assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+
+        // 07:30 UTC, seen from UTC+2: the dashboard shows the local time of
+        // day, the kept log the full date with its offset.
+        let in_utc_plus_2 = |utc: &str| {
+            utc.parse::<jiff::Timestamp>()
+                .unwrap()
+                .to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(2)))
+        };
+        assert_eq!(
+            screen_timestamp(&in_utc_plus_2("2025-07-04T07:30:00Z")),
+            "[09:30:00]"
+        );
+        // Past midnight locally, the date moves too.
+        let late = in_utc_plus_2("2025-07-04T23:30:00Z");
+        assert_eq!(log_timestamp(&late), "2025-07-05T01:30:00+02:00");
+        // The examples in the README and the docs: one moment in Berlin, UTC
+        // and New York, the last west of UTC with a negative offset.
+        let moment = "2025-07-04T07:30:00Z".parse::<jiff::Timestamp>().unwrap();
+        for (hours, expected) in [
+            (2, "2025-07-04T09:30:00+02:00"),
+            (0, "2025-07-04T07:30:00+00:00"),
+            (-4, "2025-07-04T03:30:00-04:00"),
+        ] {
+            let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(hours));
+            assert_eq!(log_timestamp(&moment.to_zoned_datetime(zone)), expected);
         }
     }
 
