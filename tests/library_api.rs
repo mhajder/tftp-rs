@@ -298,8 +298,14 @@ async fn probe_bind_reports_an_address_already_in_use() {
     let taken = holder.local_addr().expect("held address");
 
     let error = probe_bind(taken, None).expect_err("a held address must be rejected");
-    assert!(
-        error.to_string().contains("in use"),
+    // By kind, not by message: Windows words it "Only one usage of each
+    // socket address ... is normally permitted".
+    assert_eq!(
+        error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::AddrInUse),
         "unexpected error: {error}"
     );
 
@@ -839,10 +845,13 @@ async fn a_filename_cannot_forge_a_line_in_the_log() {
 
     let listener_address = wait_until_listening(&mut event_rx).await;
 
-    // Needs no valid file and no write access: one datagram is enough.
+    // Needs no valid file and no write access: one datagram is enough. The
+    // forged entry has no colons: Windows refuses a name with one (it would
+    // name an NTFS alternate data stream) before the name is ever logged,
+    // which is safe but would leave this test nothing to look at there.
     let client = UdpSocket::bind("127.0.0.1:0").await.expect("client socket");
     let mut request = Vec::from(&1_u16.to_be_bytes()[..]);
-    request.extend_from_slice(b"a\n[00:00:00] 10.0.0.1: RRQ \"secrets\" complete\0octet\0");
+    request.extend_from_slice(b"a\n[00.00.00] 10.0.0.1 RRQ \"secrets\" complete\0octet\0");
     client
         .send_to(&request, listener_address)
         .await
