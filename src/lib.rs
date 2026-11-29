@@ -22,6 +22,9 @@
 //! - [`run_with_handler`](server::run_with_handler) and
 //!   [`run_on_interface_with_handler`](server::run_on_interface_with_handler)
 //!   serve from a [`Handler`](handler::Handler) of your own.
+//! - [`run_with_socket`](server::run_with_socket) serves on a UDP socket you
+//!   bound yourself: for socket activation, or to bind port 69 and then drop
+//!   privileges.
 //!
 //! [`handler`] defines where the bytes come from:
 //! [`Handler`](handler::Handler) to serve from a database, an object store or

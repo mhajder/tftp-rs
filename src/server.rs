@@ -6,7 +6,8 @@
 //!
 //! [`run`] and [`run_on_interface`] serve one directory. To serve files from
 //! anywhere else, implement [`Handler`] and use
-//! [`run_with_handler`] or [`run_on_interface_with_handler`].
+//! [`run_with_handler`] or [`run_on_interface_with_handler`]. To serve on a
+//! socket you bound yourself, use [`run_with_socket`].
 //!
 //! The other functions help a host application check its setup before
 //! starting the server ([`validate_bind_addr`], [`validate_interface`],
@@ -23,9 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use anyhow::Context;
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -170,8 +169,9 @@ impl Default for ServerConfig {
 impl ServerConfig {
     /// Check the settings for values no transfer could work with.
     ///
-    /// [`run`], [`run_on_interface`], [`run_with_handler`] and
-    /// [`run_on_interface_with_handler`] call this before binding anything.
+    /// [`run`], [`run_on_interface`], [`run_with_handler`],
+    /// [`run_on_interface_with_handler`] and [`run_with_socket`] call this
+    /// before binding or serving anything.
     /// A `timeout_ms` of 0 makes every wait for a reply expire at once, so a
     /// transfer spends all its retries in microseconds and fails on any real
     /// network. RFC 2348 puts the smallest block size at 8 bytes.
@@ -1141,17 +1141,123 @@ pub async fn run_on_interface_with_handler<H: Handler>(
     run_inner(bind_addr, Some(interface), handler, tx, shutdown, config).await
 }
 
+/// Run the TFTP server on a UDP socket the caller has already bound,
+/// serving files from `handler`.
+///
+/// The server listens for requests on `socket` as it is, instead of binding
+/// one itself. That covers what binding by address cannot:
+///
+/// - **Socket activation.** systemd, or any service manager, binds the port
+///   and passes the socket in, so the server never needs the privilege to
+///   bind port 69 itself.
+/// - **Dropping privileges.** Bind port 69 while privileged, give up the
+///   privileges, then serve. Transfers use fresh sockets on unprivileged
+///   ephemeral ports, so nothing later needs them back.
+/// - **Socket options** the server does not set, applied by the caller
+///   before handing the socket over.
+///
+/// Otherwise the same as [`run_with_handler`]. Each transfer gets its own
+/// socket on the listener's local address and an ephemeral port. A socket
+/// bound to a network interface keeps that binding, but the transfer
+/// sockets are not bound to it: use [`run_on_interface_with_handler`] when
+/// they have to be.
+///
+/// One more difference: [`run_with_handler`] makes a wildcard IPv6 listener
+/// (`[::]`) take IPv4 clients too, but that has to be set before the socket
+/// is bound, so here it is up to the caller. Whether a `[::]` socket takes
+/// IPv4 by default depends on the operating system: Linux and macOS say yes,
+/// Windows and the BSDs no.
+///
+/// The socket is switched to non-blocking mode, which tokio needs.
+///
+/// # Errors
+///
+/// Fails before serving anything if `config` does not pass
+/// [`ServerConfig::validate`], the socket is not a UDP socket bound to an
+/// address, or it cannot be used with tokio. Once serving, as for [`run`].
+///
+/// # Example
+///
+/// ```no_run
+/// use std::net::UdpSocket;
+///
+/// use tftp_rs::handler::FsHandler;
+/// use tftp_rs::server::{run_with_socket, ServerConfig};
+/// use tokio::sync::{mpsc, watch};
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// // Bound here, for instance while still privileged; or, under systemd
+/// // socket activation, taken from the file descriptor it passes in.
+/// let socket = UdpSocket::bind("192.0.2.1:69")?;
+///
+/// let (events, _) = mpsc::unbounded_channel();
+/// let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+/// run_with_socket(
+///     socket,
+///     FsHandler::new("/srv/tftp"),
+///     events,
+///     shutdown_rx,
+///     ServerConfig::default(),
+/// )
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn run_with_socket<H: Handler>(
+    socket: std::net::UdpSocket,
+    handler: H,
+    tx: mpsc::UnboundedSender<ServerEvent>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    config: ServerConfig,
+) -> Result<()> {
+    config.validate()?;
+    // An unbound socket reports a wildcard address on port 0 rather than
+    // failing, and would wait for requests that can never reach it. A stream
+    // socket handed over by mistake would fail every receive.
+    let kind = socket2::SockRef::from(&socket)
+        .r#type()
+        .context("cannot read the socket type")?;
+    if kind != socket2::Type::DGRAM {
+        return Err(anyhow!("the socket is not a UDP socket"));
+    }
+    let local_addr = socket
+        .local_addr()
+        .context("the socket has no local address")?;
+    if local_addr.port() == 0 {
+        return Err(anyhow!("the socket is not bound to an address"));
+    }
+    socket
+        .set_nonblocking(true)
+        .context("cannot make the socket non-blocking")?;
+    let sock = UdpSocket::from_std(socket).context("cannot use the socket with tokio")?;
+    serve(sock, None, handler, tx, shutdown, config).await
+}
+
 async fn run_inner<H: Handler>(
     bind_addr: SocketAddr,
+    interface: Option<InterfaceBinding>,
+    handler: H,
+    tx: mpsc::UnboundedSender<ServerEvent>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    config: ServerConfig,
+) -> Result<()> {
+    config.validate()?;
+    let sock = bind_udp_socket(bind_addr, interface.as_ref(), None)?;
+    serve(sock, interface, handler, tx, shutdown, config).await
+}
+
+/// Serve requests arriving on the listening socket `sock` until shutdown.
+async fn serve<H: Handler>(
+    sock: UdpSocket,
     interface: Option<InterfaceBinding>,
     handler: H,
     tx: mpsc::UnboundedSender<ServerEvent>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     config: ServerConfig,
 ) -> Result<()> {
-    config.validate()?;
-    let sock = bind_udp_socket(bind_addr, interface.as_ref(), None)?;
-    let local_addr = sock.local_addr()?;
+    let local_addr = sock
+        .local_addr()
+        .context("the listening socket has no local address")?;
     let listener_description = match interface.as_ref() {
         Some(interface) => format!(
             "Listening on {local_addr} via interface {}",

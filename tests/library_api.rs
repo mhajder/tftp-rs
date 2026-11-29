@@ -1,10 +1,12 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use tftp_rs::handler::FsHandler;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use tftp_rs::server::run_on_interface;
 use tftp_rs::server::{
-    ServerConfig, ServerEvent, bind_tcp_listener, probe_bind, run, validate_bind_addr,
+    ServerConfig, ServerEvent, bind_tcp_listener, probe_bind, run, run_with_socket,
+    validate_bind_addr,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
@@ -2349,4 +2351,90 @@ async fn a_trailing_netascii_cr_that_lands_exactly_on_the_limit_is_kept() {
         std::fs::read(dir.path().join("edge.txt")).expect("stored upload"),
         b"abcd\r"
     );
+}
+
+#[tokio::test]
+async fn serves_on_a_socket_the_caller_bound() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    tokio::fs::write(dir.path().join("boot.cfg"), b"handed over")
+        .await
+        .expect("test file");
+
+    // A plain blocking std socket, as a service manager or a privileged
+    // parent would hand over.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("pre-bound socket");
+    let listener = socket.local_addr().expect("pre-bound address");
+
+    let (events, mut event_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = tokio::spawn(run_with_socket(
+        socket,
+        FsHandler::new(dir.path()),
+        events,
+        shutdown_rx,
+        ServerConfig::default(),
+    ));
+    assert_eq!(
+        wait_until_listening(&mut event_rx).await,
+        listener,
+        "the server must listen on the socket it was given"
+    );
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client socket");
+    client
+        .send_to(&rrq("boot.cfg"), listener)
+        .await
+        .expect("RRQ");
+    let (packet, transfer) = recv(&client).await;
+    assert_eq!((opcode(&packet), block(&packet)), (3, 1), "expected DATA 1");
+    assert_eq!(&packet[4..], b"handed over");
+    assert_ne!(transfer, listener, "a transfer gets a socket of its own");
+    client
+        .send_to(&common::ack(1), transfer)
+        .await
+        .expect("ACK");
+
+    shutdown_tx.send(true).expect("shutdown signal");
+    server.await.expect("server task").expect("server result");
+}
+
+#[tokio::test]
+async fn a_pre_bound_socket_still_has_its_settings_checked() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("pre-bound socket");
+    let (events, _event_rx) = mpsc::unbounded_channel();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let config = ServerConfig {
+        timeout_ms: 0,
+        ..ServerConfig::default()
+    };
+    let error = run_with_socket(socket, FsHandler::new("."), events, shutdown_rx, config)
+        .await
+        .expect_err("settings no transfer could use");
+    assert!(error.to_string().contains("timeout"), "{error}");
+}
+
+#[tokio::test]
+async fn an_unbound_socket_is_refused_instead_of_served() {
+    let socket: std::net::UdpSocket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .expect("unbound socket")
+    .into();
+    let (events, _event_rx) = mpsc::unbounded_channel();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_with_socket(
+            socket,
+            FsHandler::new("."),
+            events,
+            shutdown_rx,
+            ServerConfig::default(),
+        ),
+    )
+    .await
+    .expect("an unbound socket must be refused, not served");
+    result.expect_err("a socket bound to nothing");
 }

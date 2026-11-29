@@ -258,6 +258,13 @@ the bind address, the shutdown signal and the
 [`ServerEvent`](https://docs.rs/tftp-rs/latest/tftp_rs/server/enum.ServerEvent.html)
 stream of logs and progress.
 
+To serve files from somewhere other than a directory, implement
+[`handler::Handler`](https://docs.rs/tftp-rs/latest/tftp_rs/handler/trait.Handler.html)
+and pass it to `run_with_handler`. To serve on a UDP socket you bound
+yourself, for systemd socket activation or to bind port 69 and then drop
+privileges, use
+[`server::run_with_socket`](https://docs.rs/tftp-rs/latest/tftp_rs/server/fn.run_with_socket.html).
+
 The quick start, examples and full API reference are on
 **[docs.rs/tftp-rs](https://docs.rs/tftp-rs)**.
 
