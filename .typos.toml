@@ -1,3 +1,6 @@
+[files]
+extend-exclude = ["CHANGELOG.md"]
+
 [default.extend-words]
 # Rust TUI crate
 ratatui = "ratatui"
