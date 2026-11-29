@@ -2,6 +2,9 @@ version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
     schedule:
       interval: "weekly"
     groups:
@@ -10,6 +13,10 @@ updates:
           - "*"
   - package-ecosystem: "cargo"
     directory: "/"
+    commit-message:
+      prefix: "build"
+      prefix-development: "chore"
+      include: "scope"
     schedule:
       interval: "weekly"
     groups:
@@ -18,6 +25,9 @@ updates:
           - "*"
   - package-ecosystem: "pre-commit"
     directory: "/"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
     schedule:
       interval: "weekly"
     groups:
