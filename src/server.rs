@@ -2003,9 +2003,17 @@ async fn handle_wrq<H: Handler>(
     let windowsize = negotiated.windowsize;
     let mut oack_options = negotiated.oack;
 
-    // RFC 2349: For WRQ, echo back the client's tsize value.
-    if let Some(tsize_val) = options.get("tsize") {
-        oack_options.insert("tsize".to_string(), tsize_val.clone());
+    // RFC 2349: for a WRQ, echo back the client's tsize value. One that is
+    // not a size at all, or does not fit in 64 bits, is left unacknowledged
+    // rather than repeated back as if the server had accepted it.
+    match options.get("tsize").map(|value| value.parse::<u64>()) {
+        Some(Ok(size)) => {
+            oack_options.insert("tsize".to_string(), size.to_string());
+        }
+        Some(Err(_)) => {
+            oack_options.remove("tsize");
+        }
+        None => {}
     }
 
     let detail_str = describe_options(

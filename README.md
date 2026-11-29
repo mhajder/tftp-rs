@@ -286,7 +286,7 @@ When a client includes options in its RRQ/WRQ request, the server responds with 
 |--------------|------|-------------|
 | `blksize`    | 2348 | Block payload size, 8–65,464 bytes (default 512). Capped by `--max-block-size` and OS UDP limit. |
 | `timeout`    | 2349 | Per-transfer reply timeout in seconds (1–255). Overrides the server default for that transfer. Capped by `--max-timeout` (default 10): a larger request is left unacknowledged, unless it is no longer than `--timeout`. |
-| `tsize`      | 2349 | On octet RRQ: server reports the file size. On netascii RRQ: left unacknowledged, since the encoded transfer is longer than the file on disk. On WRQ: server echoes back the client's value. |
+| `tsize`      | 2349 | On octet RRQ: server reports the file size. On netascii RRQ: left unacknowledged, since the encoded transfer is longer than the file on disk. On WRQ: server echoes back the client's value, unless it is not a valid size. |
 | `windowsize` | 7440 | Number of DATA blocks sent before waiting for an ACK. Capped by `--max-window-size`. |
 
 ### Windowed Transfer (RFC 7440)

@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, watch};
 mod common;
 
 use common::{
-    block, expect_ack, opcode, receive_blocks, recv, request, rrq, rrq_with_options, send_data,
-    start, wait_until_listening, wrq_with_options,
+    block, expect_ack, oack_options, opcode, receive_blocks, recv, request, rrq, rrq_with_options,
+    send_data, start, wait_until_listening, wrq_with_options,
 };
 
 #[test]
@@ -2211,6 +2211,38 @@ async fn a_windowed_block_longer_than_negotiated_is_refused() {
     let (packet, _) = recv(&client).await;
     assert_eq!(opcode(&packet), 5, "expected ERROR");
     assert_eq!(block(&packet), 4, "expected illegal TFTP operation");
+
+    shutdown_tx.send(true).expect("shutdown signal");
+    server.await.expect("server task").expect("server result");
+}
+
+#[tokio::test]
+async fn an_upload_tsize_that_is_not_a_size_is_not_echoed() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let (address, shutdown_tx, server, _events) = start(dir.path(), ServerConfig::default()).await;
+
+    for (name, tsize) in [
+        ("word.bin", "lots"),
+        ("huge.bin", "99999999999999999999999"),
+    ] {
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("client socket");
+        client
+            .send_to(
+                &wrq_with_options(name, &[("tsize", tsize), ("blksize", "1024")]),
+                address,
+            )
+            .await
+            .expect("WRQ");
+        let (oack, transfer) = recv(&client).await;
+        assert_eq!(opcode(&oack), 6, "expected an OACK");
+        let options = oack_options(&oack);
+        assert_eq!(options.get("blksize").map(String::as_str), Some("1024"));
+        assert!(!options.contains_key("tsize"), "{tsize}: {options:?}");
+
+        // The upload itself still goes through.
+        send_data(&client, transfer, 1, b"ok").await;
+        expect_ack(&client, 1).await;
+    }
 
     shutdown_tx.send(true).expect("shutdown signal");
     server.await.expect("server task").expect("server result");
