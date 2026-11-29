@@ -626,7 +626,8 @@ fn draw_transfers(f: &mut Frame, app: &mut App, area: Rect) {
         ]);
         f.render_widget(Paragraph::new(info_line), rows[idx]);
 
-        // Progress gauge — different for downloads (known size) vs uploads.
+        // Progress gauge: a ratio when the size is known, otherwise just the
+        // byte count.
         if tf.size_known {
             let ratio = if tf.total_bytes > 0 {
                 (tf.transferred as f64 / tf.total_bytes as f64).min(1.0)
@@ -645,8 +646,13 @@ fn draw_transfers(f: &mut Frame, app: &mut App, area: Rect) {
                 .ratio(ratio);
             f.render_widget(gauge, rows[idx + 1]);
         } else {
-            // Upload: total is unknown, show transferred bytes only.
-            let label = format!("{} uploaded", human_bytes(tf.transferred));
+            // Total unknown: an upload without tsize, or a download from a
+            // handler that gave no size. Show transferred bytes only.
+            let verb = match tf.kind {
+                TransferKind::Download => "downloaded",
+                TransferKind::Upload => "uploaded",
+            };
+            let label = format!("{} {verb}", human_bytes(tf.transferred));
             let gauge = Gauge::default()
                 .gauge_style(Style::default().fg(kind_color).bg(Color::DarkGray))
                 .label(label)
