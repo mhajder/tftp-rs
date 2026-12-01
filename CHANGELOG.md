@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/mhajder/tftp-rs/compare/v0.5.0...v0.5.1) (2026-12-01)
+
+
+### 📦 Build
+
+* **dev:** keep only line tables in dev debug info ([3b44eba](https://github.com/mhajder/tftp-rs/commit/3b44eba00b02e8b59e6e928d0fbc06b7d64b9dbc))
+
 ## [0.5.0](https://github.com/mhajder/tftp-rs/compare/v0.4.3...v0.5.0) (2026-11-29)
 
 
