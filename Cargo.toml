@@ -63,3 +63,6 @@ lto = "fat"
 codegen-units = 1
 strip = true
 opt-level = "s"
+
+[profile.dev]
+debug = "line-tables-only"
