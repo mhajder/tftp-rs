@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/mhajder/tftp-rs/compare/v0.5.0...v0.5.1) (2026-12-20)
+
+
+### 📦 Build
+
+* **deps:** bump the cargo-dependencies group across 1 directory with 4 updates ([#62](https://github.com/mhajder/tftp-rs/issues/62)) ([1feb3e2](https://github.com/mhajder/tftp-rs/commit/1feb3e2007369eb3a475ce2e2d463f1f47f10ed1))
+* **dev:** keep only line tables in dev debug info ([3b44eba](https://github.com/mhajder/tftp-rs/commit/3b44eba00b02e8b59e6e928d0fbc06b7d64b9dbc))
+
 ## [0.5.0](https://github.com/mhajder/tftp-rs/compare/v0.4.3...v0.5.0) (2026-11-29)
 
 
