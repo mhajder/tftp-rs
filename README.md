@@ -47,6 +47,7 @@ while it does.
 - **Subdirectory support**: read and write files in nested directories (e.g. `ios/config/router.cfg`)
 - **Async I/O**: built on `tokio` with non-blocking UDP sockets
 - **Ephemeral transfer sockets**: each transfer gets its own OS-assigned port, keeping the main listener free
+- **Single-port mode**: `--single-port` keeps whole transfers on the listening port instead, for stateful firewalls and NAT
 - **Request deduplication**: duplicate requests from the same peer are silently dropped while a transfer is already in progress
 - **Configurable retransmission**: `--timeout` (ms) and `--max-retries` to tune behaviour for unstable networks
 
@@ -159,6 +160,9 @@ tftp-rs -d /srv/tftp --allow-overwrite false
 # server, when enabled, is scoped to the same interface.
 tftp-rs --bind 192.0.2.1 --interface eth0 -d /srv/tftp
 
+# Keep whole transfers on port 69, for a stateful firewall or NAT
+tftp-rs --bind 192.0.2.1 -d /srv/tftp --single-port
+
 # All options combined
 tftp-rs -p 69 -d /srv/tftp -l /var/log/tftp.log --http-port 8080 -w 4 -t 200
 ```
@@ -184,6 +188,7 @@ Options:
       --max-upload-size <BYTES>        Reject an upload past this size (0 = unlimited) [default: 0]
       --disable-read                   Reject all RRQ (download) requests
       --disable-write                  Reject all WRQ (upload) requests
+      --single-port                    Keep every transfer on the listening port (for firewalls and NAT)
       --headless                       Log to stdout instead of drawing the dashboard (automatic without a terminal)
   -h, --help                           Print help
   -V, --version                        Print version
@@ -195,6 +200,13 @@ source address per reply. Passing an explicit `--bind` address guarantees
 replies leave from the address the client contacted, which is what multi-homed
 hosts and VPN setups need. Embedders can enforce that with
 `server::validate_bind_addr`.
+
+With `--single-port`, transfers share the listening port instead, like
+dnsmasq's `--tftp-single-port`. A stateful firewall or NAT then sees each
+transfer as one flow, and needs no TFTP helper or extra open ports. RFC 1350
+asks for a separate port per transfer, so this is off by default. On a host
+with several addresses, combine it with an explicit `--bind`: a reply from
+another address would not match the flow.
 
 `--bind ::` serves IPv4 clients as well as IPv6 ones on every platform, so it
 also takes the IPv4 port: another service already on `0.0.0.0` with the same
@@ -310,6 +322,7 @@ tests/
                        handling, option negotiation, retransmission budgets,
                        and the error replies a client is owed
   handler.rs           Serving from a custom Handler instead of a directory
+  single_port.rs       Transfers that stay on the listening port
   headless.rs          The binary without a terminal: logging and SIGTERM
 ```
 

@@ -15,7 +15,8 @@
 //! ([`bind_tcp_listener`]), or serve the same directory safely over another
 //! protocol ([`sanitize_path`], [`is_upload_staging_name`], [`single_line`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::CString;
 use std::net::SocketAddr;
@@ -27,7 +28,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{Duration, timeout, timeout_at};
 
 use crate::handler::{FsHandler, Handler, HandlerError, ReadRequest, Upload, WriteRequest};
@@ -50,6 +51,18 @@ const LISTENER_ERROR_PAUSE: Duration = Duration::from_millis(10);
 /// the listener is taken to be broken rather than hit by a bad datagram:
 /// about a second of nothing but errors.
 const LISTENER_MAX_CONSECUTIVE_ERRORS: u32 = 100;
+
+/// Smallest buffer given to a transfer for packets it has yet to read.
+const MIN_TRANSFER_BUFFER: usize = 256 * 1024;
+
+/// What a packet waiting for a transfer counts for on top of its length, so
+/// that a stream of empty datagrams still fills the buffer.
+const PACKET_OVERHEAD: usize = 64;
+
+/// Socket buffer sizes to try for a listener that carries every transfer,
+/// largest first. Some systems refuse a size above their limit outright
+/// instead of settling for the limit.
+const SINGLE_PORT_BUFFERS: [usize; 3] = [4 * 1024 * 1024, 1024 * 1024, MIN_TRANSFER_BUFFER];
 
 /// Default timeout before retransmitting (milliseconds).
 const DEFAULT_TIMEOUT_MS: u64 = 500;
@@ -147,6 +160,27 @@ pub struct ServerConfig {
     /// uploads land on storage shared with something that must not run out
     /// of space: the served directory's filesystem, or a handler's backend.
     pub max_upload_bytes: u64,
+    /// Whether to keep every transfer on the listening port (default false).
+    ///
+    /// RFC 1350 has the server answer each request from a port of its own,
+    /// which a stateful firewall or a NAT between client and server sees as
+    /// an unrelated flow and may drop. With this on, all replies leave from
+    /// the listening port instead, so only that port has to be let through.
+    /// Clients are told apart by address and port alone.
+    ///
+    /// This departs from the RFC. Clients that follow it cope, since they
+    /// answer whichever port the first reply came from, but the server's port
+    /// no longer tells a late packet of one transfer from a packet of the
+    /// next, nor is it something an attacker forging packets has to guess.
+    ///
+    /// The transfers share the listener's socket, so on a wildcard address
+    /// the operating system still picks the source address of replies. Listen
+    /// on an explicit address if the host has several, or a reply may leave
+    /// from one the firewall does not expect.
+    ///
+    /// Transfers still running at shutdown need the socket until they end, so
+    /// the port stays in use for that long after the server returns.
+    pub single_port: bool,
 }
 
 impl Default for ServerConfig {
@@ -162,6 +196,7 @@ impl Default for ServerConfig {
             enable_write: true,
             max_concurrent_transfers: DEFAULT_MAX_CONCURRENT_TRANSFERS,
             max_upload_bytes: 0,
+            single_port: false,
         }
     }
 }
@@ -283,8 +318,10 @@ fn resolve_interface_index(_name: &str) -> Result<NonZeroU32> {
 struct TransferContext<H> {
     id: u64,
     peer: SocketAddr,
-    local_addr: SocketAddr,
-    interface: Option<InterfaceBinding>,
+    endpoint: Endpoint,
+    /// Where this transfer's packets arrive when it shares the listener's
+    /// socket.
+    inbox: Option<Inbox>,
     handler: Arc<H>,
     tx: mpsc::UnboundedSender<ServerEvent>,
     config: Arc<ServerConfig>,
@@ -426,7 +463,7 @@ fn is_no_buffer_space(error: &std::io::Error) -> bool {
 
 /// Send a datagram, retrying transparently on transient ENOBUFS errors
 /// produced when the outgoing buffer is momentarily full.
-async fn send_resilient(sock: &UdpSocket, buf: &[u8]) -> Result<()> {
+async fn send_resilient(sock: &TransferSocket, buf: &[u8]) -> Result<()> {
     for attempt in 0..ENOBUFS_MAX_RETRIES {
         match sock.send(buf).await {
             Ok(_) => return Ok(()),
@@ -544,6 +581,255 @@ pub fn bind_tcp_listener(
     Ok(raw.into())
 }
 
+/// Where the server's replies come from: fresh sockets on the listener's
+/// address, or the listener's own socket in single-port mode.
+#[derive(Clone)]
+struct Endpoint {
+    local_addr: SocketAddr,
+    interface: Option<InterfaceBinding>,
+    /// The listening socket, when [`ServerConfig::single_port`] is on.
+    shared: Option<Arc<UdpSocket>>,
+}
+
+impl Endpoint {
+    /// The socket for one transfer. `inbox` is where the listener delivers
+    /// its packets in single-port mode, and unused otherwise.
+    async fn transfer_socket(
+        &self,
+        peer: SocketAddr,
+        inbox: Option<Inbox>,
+        blksize: usize,
+    ) -> Result<TransferSocket> {
+        if let (Some(sock), Some(inbox)) = (&self.shared, inbox) {
+            inbox.grow(transfer_buffer_size(blksize));
+            return Ok(TransferSocket::Shared {
+                sock: Arc::clone(sock),
+                peer,
+                inbox,
+            });
+        }
+        bind_transfer_socket(self.local_addr, self.interface.as_ref(), peer, blksize)
+            .await
+            .map(TransferSocket::Own)
+    }
+
+    /// Answer a request that never became a transfer with an error.
+    async fn send_error(&self, peer: SocketAddr, code: u16, message: &str) {
+        let error = Packet::ERROR {
+            code,
+            msg: message.to_string(),
+        }
+        .to_bytes();
+        if let Some(sock) = &self.shared {
+            let _ = sock.send_to(&error, peer).await;
+        } else if let Ok(sock) =
+            bind_udp_socket(with_port(self.local_addr, 0), self.interface.as_ref(), None)
+        {
+            let _ = sock.send_to(&error, peer).await;
+        }
+    }
+}
+
+/// What a transfer exchanges packets with its client through.
+enum TransferSocket {
+    /// A socket of its own, connected to the client.
+    Own(UdpSocket),
+    /// The listener's socket. The listener reads it, and passes on what the
+    /// client sends.
+    Shared {
+        sock: Arc<UdpSocket>,
+        peer: SocketAddr,
+        inbox: Inbox,
+    },
+}
+
+impl TransferSocket {
+    async fn send(&self, packet: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Own(sock) => sock.send(packet).await,
+            Self::Shared { sock, peer, .. } => sock.send_to(packet, *peer).await,
+        }
+    }
+
+    /// Receive the client's next packet. Like a socket's own `recv`, it can
+    /// be cancelled without losing a packet.
+    async fn recv(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Own(sock) => sock.recv(buf).await,
+            Self::Shared { inbox, .. } => inbox.recv(buf).await,
+        }
+    }
+}
+
+/// Packets the listener has received for one transfer.
+///
+/// It holds a limited number of bytes, as a socket's receive buffer does, and
+/// packets that do not fit are dropped the same way. A transfer slow to read,
+/// on a slow disk for instance, can therefore neither hold up the listener
+/// nor have a client fill the server's memory.
+struct Inbox {
+    packets: mpsc::UnboundedReceiver<Delivery>,
+    room: Arc<Semaphore>,
+    next: Arc<Mutex<NextRequest>>,
+}
+
+/// The listener's end of an [`Inbox`].
+struct InboxSender {
+    packets: mpsc::UnboundedSender<Delivery>,
+    room: Arc<Semaphore>,
+    next: Arc<Mutex<NextRequest>>,
+}
+
+/// A request that arrived while its client's transfer still had packets to
+/// act on.
+///
+/// The client may have sent it because one of those packets ends the
+/// transfer: the last ACK, or an ERROR. If the transfer does end, the request
+/// goes back to the listener. If it waits for more packets instead, the
+/// request was a repeat, and is forgotten.
+#[derive(Default)]
+struct NextRequest {
+    /// Whether the transfer has been sent a packet since it last ran out.
+    transfer_is_behind: bool,
+    datagram: Option<Vec<u8>>,
+}
+
+/// A packet in an [`Inbox`], and the room it takes up there until dropped.
+struct Delivery {
+    packet: Vec<u8>,
+    _room: OwnedSemaphorePermit,
+}
+
+impl Inbox {
+    fn new() -> (InboxSender, Self) {
+        let (sender, packets) = mpsc::unbounded_channel();
+        let room = Arc::new(Semaphore::new(MIN_TRANSFER_BUFFER));
+        let next = Arc::<Mutex<NextRequest>>::default();
+        (
+            InboxSender {
+                packets: sender,
+                room: Arc::clone(&room),
+                next: Arc::clone(&next),
+            },
+            Self {
+                packets,
+                room,
+                next,
+            },
+        )
+    }
+
+    /// Make room for `size` bytes, once the block size is known. Called once.
+    fn grow(&self, size: usize) {
+        self.room
+            .add_permits(size.saturating_sub(MIN_TRANSFER_BUFFER));
+    }
+
+    async fn recv(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        {
+            let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.packets.is_empty() {
+                *next = NextRequest::default();
+            }
+        }
+        let Some(Delivery { packet, _room }) = self.packets.recv().await else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the listener is gone",
+            ));
+        };
+        let len = packet.len().min(buf.len());
+        buf[..len].copy_from_slice(&packet[..len]);
+        Ok(len)
+    }
+}
+
+impl InboxSender {
+    /// Hand a packet to the transfer, or drop it if there is no room.
+    fn deliver(&self, packet: &[u8]) {
+        let size = (packet.len() + PACKET_OVERHEAD) as u32;
+        if let Ok(room) = Arc::clone(&self.room).try_acquire_many_owned(size) {
+            let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+            next.transfer_is_behind = true;
+            let _ = self.packets.send(Delivery {
+                packet: packet.to_vec(),
+                _room: room,
+            });
+        }
+    }
+
+    /// Keep a request until it is clear whether the transfer has ended.
+    /// Returns `false` if it plainly has not, being up to date and waiting.
+    fn hold(&self, request: &[u8]) -> bool {
+        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        if next.transfer_is_behind {
+            next.datagram = Some(request.to_vec());
+        }
+        next.transfer_is_behind
+    }
+
+    /// The request kept by [`hold`](Self::hold), once the transfer has ended.
+    fn held(&self) -> Option<Vec<u8>> {
+        self.next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .datagram
+            .take()
+    }
+}
+
+/// Room for a comfortable number of packets in flight.
+fn transfer_buffer_size(blksize: usize) -> usize {
+    ((4 + blksize) * 16).max(MIN_TRANSFER_BUFFER)
+}
+
+/// Enlarge the buffers of a listener that is to carry every transfer. The
+/// default is sized for the odd request, and one the caller already made
+/// larger is left alone.
+fn enlarge_listener_buffers(sock: &UdpSocket) {
+    let Ok(spare) = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None) else {
+        return;
+    };
+    let sock = socket2::SockRef::from(sock);
+    enlarge_buffer(
+        &sock,
+        &spare,
+        socket2::Socket::recv_buffer_size,
+        socket2::Socket::set_recv_buffer_size,
+    );
+    enlarge_buffer(
+        &sock,
+        &spare,
+        socket2::Socket::send_buffer_size,
+        socket2::Socket::set_send_buffer_size,
+    );
+}
+
+/// Enlarge one of a listener's buffers, never leaving it smaller than it was.
+///
+/// Linux accepts any size and settles for its limit, which can be below what
+/// the buffer already has: systemd, for one, sets a socket's `ReceiveBuffer=`
+/// past the limit. So each size is tried on `spare` first.
+fn enlarge_buffer(
+    sock: &socket2::Socket,
+    spare: &socket2::Socket,
+    get: fn(&socket2::Socket) -> std::io::Result<usize>,
+    set: fn(&socket2::Socket, usize) -> std::io::Result<()>,
+) {
+    let Ok(current) = get(sock) else { return };
+    for size in SINGLE_PORT_BUFFERS {
+        if current >= size {
+            return;
+        }
+        if set(spare, size).is_ok() {
+            if get(spare).is_ok_and(|granted| granted > current) {
+                let _ = set(sock, size);
+            }
+            return;
+        }
+    }
+}
+
 /// Create an ephemeral UDP socket with send/receive buffers sized for the
 /// negotiated block size.  The OS default buffer (~9 KB on macOS) is too
 /// small for blksize values above ~8 KB and causes "No buffer space
@@ -560,12 +846,14 @@ async fn bind_transfer_socket(
         ));
     }
 
-    // Need room for a comfortable number of packets in flight.
-    let buf_size = ((4 + blksize) * 16).max(256 * 1024);
     // Each transfer retains the listener's local address and only makes the
     // port ephemeral. An explicit listener address must never widen into a
     // wildcard bind here; a wildcard listener stays a wildcard.
-    let sock = bind_udp_socket(with_port(local_addr, 0), interface, Some(buf_size))?;
+    let sock = bind_udp_socket(
+        with_port(local_addr, 0),
+        interface,
+        Some(transfer_buffer_size(blksize)),
+    )?;
     sock.connect(peer).await?;
 
     Ok(sock)
@@ -588,22 +876,6 @@ pub fn validate_bind_addr(addr: SocketAddr) -> Result<()> {
 fn with_port(mut addr: SocketAddr, port: u16) -> SocketAddr {
     addr.set_port(port);
     addr
-}
-
-async fn send_error(
-    local_addr: SocketAddr,
-    interface: Option<&InterfaceBinding>,
-    peer: SocketAddr,
-    code: u16,
-    message: &str,
-) {
-    if let Ok(socket) = bind_udp_socket(with_port(local_addr, 0), interface, None) {
-        let error = Packet::ERROR {
-            code,
-            msg: message.to_string(),
-        };
-        let _ = socket.send_to(&error.to_bytes(), peer).await;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -900,7 +1172,8 @@ fn describe_options(
 /// Run the TFTP server on one local address.
 ///
 /// Every transfer socket reuses the listener's local address with an
-/// ephemeral port. Pass an explicit address, and replies are guaranteed to
+/// ephemeral port, unless [`ServerConfig::single_port`] keeps transfers on
+/// the listener's own socket. Pass an explicit address, and replies are guaranteed to
 /// leave from the address the client contacted, which matters on a host with
 /// several interfaces. Pass a wildcard such as `0.0.0.0` or `::`, and the
 /// transfer sockets are wildcard-bound too, leaving the source address to the
@@ -919,7 +1192,8 @@ fn describe_options(
 /// does as `run` starts, or once its sender is dropped. Keep the sender alive
 /// for as long as the server should run; sending `false` does nothing.
 /// Transfers already in progress are not cancelled: each one carries on until
-/// it completes or runs out of retries.
+/// it completes or runs out of retries. With [`ServerConfig::single_port`]
+/// the port stays in use until the last of them has.
 ///
 /// # Errors
 ///
@@ -1160,7 +1434,8 @@ pub async fn run_on_interface_with_handler<H: Handler>(
 /// socket on the listener's local address and an ephemeral port. A socket
 /// bound to a network interface keeps that binding, but the transfer
 /// sockets are not bound to it: use [`run_on_interface_with_handler`] when
-/// they have to be.
+/// they have to be. With [`ServerConfig::single_port`] there are no transfer
+/// sockets, and everything goes through `socket`.
 ///
 /// One more difference: [`run_with_handler`] makes a wildcard IPv6 listener
 /// (`[::]`) take IPv4 clients too, but that has to be set before the socket
@@ -1258,7 +1533,7 @@ async fn serve<H: Handler>(
     let local_addr = sock
         .local_addr()
         .context("the listening socket has no local address")?;
-    let listener_description = match interface.as_ref() {
+    let listener_description = match &interface {
         Some(interface) => format!(
             "Listening on {local_addr} via interface {}",
             interface.name()
@@ -1266,6 +1541,20 @@ async fn serve<H: Handler>(
         None => format!("Listening on {local_addr}"),
     };
     let _ = tx.send(log_event(listener_description));
+
+    let sock = Arc::new(sock);
+    if config.single_port {
+        enlarge_listener_buffers(&sock);
+        let _ = tx.send(log_event(format!(
+            "Single port: transfers stay on port {}",
+            local_addr.port()
+        )));
+    }
+    let endpoint = Endpoint {
+        local_addr,
+        interface,
+        shared: config.single_port.then(|| Arc::clone(&sock)),
+    };
 
     let _ = tx.send(log_event(format!(
         "Max negotiable blksize: {}",
@@ -1295,25 +1584,36 @@ async fn serve<H: Handler>(
     // Track in-progress transfers to reject duplicate requests from the same peer.
     // A std mutex: the lock is never held across an await, and the guard that
     // releases a peer has to take it from `Drop`.
-    let reqs_in_progress: Arc<Mutex<HashSet<SocketAddr>>> = Arc::new(Mutex::new(HashSet::new()));
+    // In single-port mode it is also how their packets find them.
+    let (transfers, mut held_requests) = TransfersInProgress::new();
+
+    // Transfers in progress carry on after this function returns or its
+    // future is dropped. Those sharing the listener's socket still need
+    // someone to read it for them.
+    let handover = config
+        .single_port
+        .then(|| ListenerHandover::new(Arc::clone(&sock), transfers.clone()));
 
     // One permit per transfer in flight, released when its task ends.
-    let transfer_slots = Arc::new(tokio::sync::Semaphore::new(
-        if config.max_concurrent_transfers == 0 {
-            tokio::sync::Semaphore::MAX_PERMITS
-        } else {
-            config.max_concurrent_transfers
-        },
-    ));
+    let transfer_slots = Arc::new(Semaphore::new(if config.max_concurrent_transfers == 0 {
+        Semaphore::MAX_PERMITS
+    } else {
+        config.max_concurrent_transfers
+    }));
 
     loop {
         tokio::select! {
-            result = sock.recv_from(&mut buf) => {
+            result = next_datagram(&sock, &mut held_requests, &mut buf) => {
                 let (n, peer) = match result {
                     Ok(received) => {
                         consecutive_errors = 0;
                         received
                     }
+                    // Windows reports a client that has gone away on the
+                    // socket that last sent to it, which in single-port mode
+                    // is this one. That client's transfer times out by
+                    // itself, and the others must not be held up for it.
+                    Err(e) if config.single_port && is_from_a_gone_client(&e) => continue,
                     // Whatever went wrong usually went wrong for one datagram,
                     // which anyone can send, and returning would stop the
                     // whole service. The pause keeps an error that does repeat
@@ -1333,6 +1633,9 @@ async fn serve<H: Handler>(
                         continue;
                     }
                 };
+                if transfers.deliver(peer, &buf[..n]) {
+                    continue;
+                }
                 let pkt = match Packet::from_bytes(&buf[..n]) {
                     Ok(p) => p,
                     Err(e) => {
@@ -1344,7 +1647,7 @@ async fn serve<H: Handler>(
                         // bytes needed to provoke it, and the source address
                         // is not verified.
                         if malformed_replies.take() {
-                            send_error(local_addr, interface.as_ref(), peer, 4, "Illegal TFTP operation").await;
+                            endpoint.send_error(peer, 4, "Illegal TFTP operation").await;
                         }
                         continue;
                     }
@@ -1375,7 +1678,7 @@ async fn serve<H: Handler>(
                     // the same longer-than-the-request reply, so the same
                     // budget applies.
                     if malformed_replies.take() {
-                        send_error(local_addr, interface.as_ref(), peer, 2, denied).await;
+                        endpoint.send_error(peer, 2, denied).await;
                     }
                     continue;
                 }
@@ -1389,8 +1692,17 @@ async fn serve<H: Handler>(
                     continue;
                 };
 
+                let (inbox_sender, inbox) = if config.single_port {
+                    let (sender, inbox) = Inbox::new();
+                    (Some(sender), Some(inbox))
+                } else {
+                    (None, None)
+                };
                 // Reject duplicate request from same peer.
-                let Some(in_progress) = PeerInProgress::claim(&reqs_in_progress, peer) else {
+                let Some(in_progress) = PeerInProgress::claim(&transfers, peer, inbox_sender) else {
+                    if transfers.hold(peer, &buf[..n]) {
+                        continue;
+                    }
                     let _ = tx.send(log_event(format!("{peer}: duplicate {request} ignored (transfer in progress)")));
                     continue;
                 };
@@ -1400,13 +1712,14 @@ async fn serve<H: Handler>(
                 let ctx = TransferContext {
                     id,
                     peer,
-                    local_addr,
-                    interface: interface.clone(),
+                    endpoint: endpoint.clone(),
+                    inbox,
                     handler: Arc::clone(&handler),
                     tx: tx.clone(),
                     config: Arc::clone(&config),
                 };
                 let tx2 = tx.clone();
+                let running = handover.as_ref().and_then(ListenerHandover::running);
                 tokio::spawn(async move {
                     let result = run_catching_panics(async move {
                         match kind {
@@ -1415,8 +1728,11 @@ async fn serve<H: Handler>(
                         }
                     })
                     .await;
-                    drop(in_progress);
+                    // The slot first: a request held for this client goes
+                    // back to the listener with `in_progress`, and needs one.
                     drop(slot);
+                    drop(in_progress);
+                    drop(running);
                     if let Err(e) = result {
                         let _ = tx2.send(ServerEvent::TransferFailed { id, error: e.to_string() });
                         let _ = tx2.send(log_event(format!("{peer}: {request} error: {e}")));
@@ -1435,6 +1751,93 @@ async fn serve<H: Handler>(
         }
     }
     Ok(())
+}
+
+/// Leaves a task reading the listener's socket when the server stops, for as
+/// long as there are transfers sharing it.
+///
+/// It does so on drop, so that it makes no difference to them whether the
+/// server returned or its future was dropped, as when its task is aborted.
+struct ListenerHandover {
+    sock: Arc<UdpSocket>,
+    transfers: TransfersInProgress,
+    runtime: tokio::runtime::Handle,
+    /// Every transfer task holds a clone of the sender, so that the receiver
+    /// ends once they have. Taken on drop.
+    running: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+}
+
+impl ListenerHandover {
+    fn new(sock: Arc<UdpSocket>, transfers: TransfersInProgress) -> Self {
+        Self {
+            sock,
+            transfers,
+            runtime: tokio::runtime::Handle::current(),
+            running: Some(mpsc::channel(1)),
+        }
+    }
+
+    /// For a transfer task to hold until it ends.
+    fn running(&self) -> Option<mpsc::Sender<()>> {
+        self.running.as_ref().map(|(running, _)| running.clone())
+    }
+}
+
+impl Drop for ListenerHandover {
+    fn drop(&mut self) {
+        let Some((running, mut all_done)) = self.running.take() else {
+            return;
+        };
+        drop(running);
+        if all_done.try_recv() == Err(mpsc::error::TryRecvError::Disconnected) {
+            return;
+        }
+        let sock = Arc::clone(&self.sock);
+        let transfers = self.transfers.clone();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                () = deliver_only(&sock, &transfers) => {}
+                _ = all_done.recv() => {}
+            }
+        });
+    }
+}
+
+/// The next datagram for the listener: a request that had to wait for its
+/// client's previous transfer to end, or else one from the socket.
+async fn next_datagram(
+    sock: &UdpSocket,
+    held_requests: &mut mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    tokio::select! {
+        biased;
+        Some((request, peer)) = held_requests.recv() => {
+            buf[..request.len()].copy_from_slice(&request);
+            Ok((request.len(), peer))
+        }
+        result = sock.recv_from(buf) => result,
+    }
+}
+
+/// Keep passing packets to the transfers in progress, taking no new requests.
+async fn deliver_only(sock: &UdpSocket, transfers: &TransfersInProgress) {
+    let mut buf = vec![0u8; LISTENER_BUFFER];
+    loop {
+        match sock.recv_from(&mut buf).await {
+            Ok((n, peer)) => {
+                transfers.deliver(peer, &buf[..n]);
+            }
+            Err(e) if is_from_a_gone_client(&e) => {}
+            Err(_) => tokio::time::sleep(LISTENER_ERROR_PAUSE).await,
+        }
+    }
+}
+
+/// Whether a failed receive reports that an earlier reply reached a closed
+/// port, rather than anything wrong with the socket.
+fn is_from_a_gone_client(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::ConnectionReset
 }
 
 /// Run a transfer handler as a task of its own, turning a panic in it into an
@@ -1506,25 +1909,86 @@ fn request_outcome<T>(
     }
 }
 
-/// A peer's entry in the set of transfers in progress, released on drop.
+/// The clients with a transfer in progress and, in single-port mode, where
+/// each one's packets go.
+#[derive(Clone)]
+struct TransfersInProgress {
+    peers: Arc<Mutex<HashMap<SocketAddr, Option<InboxSender>>>>,
+    /// Where a held request goes once its client's transfer has ended.
+    held_requests: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
+}
+
+impl TransfersInProgress {
+    /// Also returns the receiver for the requests that had to be held.
+    fn new() -> (Self, mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>) {
+        let (held_requests, receiver) = mpsc::unbounded_channel();
+        let transfers = Self {
+            peers: Arc::default(),
+            held_requests,
+        };
+        (transfers, receiver)
+    }
+
+    /// Hold a request from a client with a transfer in progress, if that
+    /// transfer may be about to end. See [`NextRequest`].
+    fn hold(&self, peer: SocketAddr, request: &[u8]) -> bool {
+        match self
+            .peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer)
+        {
+            Some(Some(inbox)) => inbox.hold(request),
+            Some(None) => false,
+            // The transfer ended since the claim failed.
+            None => self.held_requests.send((request.to_vec(), peer)).is_ok(),
+        }
+    }
+
+    /// Pass a datagram from `peer` to its transfer. Returns `false`, leaving
+    /// it to the listener, when there is none sharing the listener's socket,
+    /// or when it is a request, which never belongs to a running transfer.
+    fn deliver(&self, peer: SocketAddr, datagram: &[u8]) -> bool {
+        if matches!(datagram, [0, 1 | 2, ..]) {
+            return false;
+        }
+        let transfers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(Some(inbox)) = transfers.get(&peer) else {
+            return false;
+        };
+        inbox.deliver(datagram);
+        true
+    }
+}
+
+/// A peer's entry among the transfers in progress, released on drop.
 ///
 /// Releasing on drop rather than after the handler returns means a handler
 /// that panics still frees the peer. Otherwise every later request from that
 /// address would be ignored as a duplicate for as long as the server runs.
 struct PeerInProgress {
-    set: Arc<Mutex<HashSet<SocketAddr>>>,
+    transfers: TransfersInProgress,
     peer: SocketAddr,
 }
 
 impl PeerInProgress {
     /// Mark `peer` as busy, or return `None` if it already is.
-    fn claim(set: &Arc<Mutex<HashSet<SocketAddr>>>, peer: SocketAddr) -> Option<Self> {
-        let inserted = set
+    fn claim(
+        transfers: &TransfersInProgress,
+        peer: SocketAddr,
+        inbox: Option<InboxSender>,
+    ) -> Option<Self> {
+        match transfers
+            .peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(peer);
-        inserted.then(|| Self {
-            set: Arc::clone(set),
+            .entry(peer)
+        {
+            Entry::Occupied(_) => return None,
+            Entry::Vacant(entry) => entry.insert(inbox),
+        };
+        Some(Self {
+            transfers: transfers.clone(),
             peer,
         })
     }
@@ -1532,10 +1996,17 @@ impl PeerInProgress {
 
 impl Drop for PeerInProgress {
     fn drop(&mut self) {
-        self.set
+        let inbox = self
+            .transfers
+            .peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.peer);
+            .remove(&self.peer)
+            .flatten();
+        if let Some(request) = inbox.and_then(|inbox| inbox.held()) {
+            // Fails once the server has stopped, and takes no more requests.
+            let _ = self.transfers.held_requests.send((request, self.peer));
+        }
     }
 }
 
@@ -1657,12 +2128,13 @@ impl From<HandlerError> for RequestFailure {
 /// Tell the client why its request failed, then hand the error back to the
 /// caller for logging.
 async fn report_failure(
-    local_addr: SocketAddr,
-    interface: Option<&InterfaceBinding>,
+    endpoint: &Endpoint,
     peer: SocketAddr,
     failure: RequestFailure,
 ) -> anyhow::Error {
-    send_error(local_addr, interface, peer, failure.code, failure.message).await;
+    endpoint
+        .send_error(peer, failure.code, failure.message)
+        .await;
     failure.error
 }
 
@@ -1679,8 +2151,8 @@ async fn handle_rrq<H: Handler>(
     let TransferContext {
         id,
         peer,
-        local_addr,
-        interface,
+        endpoint,
+        inbox,
         handler,
         tx,
         config,
@@ -1697,7 +2169,7 @@ async fn handle_rrq<H: Handler>(
         match request_outcome(catch_panic(async { handler.read(request).await }).await) {
             Ok(opened) => opened,
             Err(failure) => {
-                return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
+                return Err(report_failure(&endpoint, peer, failure).await);
             }
         };
     let total_bytes = size.unwrap_or(0);
@@ -1762,8 +2234,7 @@ async fn handle_rrq<H: Handler>(
         size_known: size.is_some(),
     }));
 
-    // Bind an ephemeral socket for this transfer with appropriately sized buffers.
-    let sock = bind_transfer_socket(local_addr, interface.as_ref(), peer, blksize).await?;
+    let mut sock = endpoint.transfer_socket(peer, inbox, blksize).await?;
     let mut recv_buf = vec![0u8; MAX_PACKET];
     let max_retries = config.max_retries;
 
@@ -2107,7 +2578,7 @@ fn has_encoder_overflow(encoder: &Option<NetasciiEncoder>) -> bool {
 }
 
 /// Send every block still in a download window.
-async fn send_window(sock: &UdpSocket, window: &[(u16, Vec<u8>)]) -> Result<()> {
+async fn send_window(sock: &TransferSocket, window: &[(u16, Vec<u8>)]) -> Result<()> {
     for (bn, payload) in window {
         send_resilient(sock, &encode_data(*bn, payload)).await?;
     }
@@ -2144,8 +2615,8 @@ async fn handle_wrq<H: Handler>(
     let TransferContext {
         id,
         peer,
-        local_addr,
-        interface,
+        endpoint,
+        inbox,
         handler,
         tx,
         config,
@@ -2211,7 +2682,7 @@ async fn handle_wrq<H: Handler>(
                 config.max_upload_bytes
             ),
         );
-        return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
+        return Err(report_failure(&endpoint, peer, failure).await);
     }
 
     // Everything that can refuse the upload has to happen before the first
@@ -2231,7 +2702,7 @@ async fn handle_wrq<H: Handler>(
         match request_outcome(catch_panic(async { handler.write(request).await }).await) {
             Ok(writer) => writer,
             Err(failure) => {
-                return Err(report_failure(local_addr, interface.as_ref(), peer, failure).await);
+                return Err(report_failure(&endpoint, peer, failure).await);
             }
         };
 
@@ -2246,7 +2717,7 @@ async fn handle_wrq<H: Handler>(
         size_known: expected_size > 0,
     }));
 
-    let sock = bind_transfer_socket(local_addr, interface.as_ref(), peer, blksize).await?;
+    let mut sock = endpoint.transfer_socket(peer, inbox, blksize).await?;
     let mut recv_buf = vec![0u8; MAX_PACKET];
     let max_retries = config.max_retries;
 
@@ -2644,7 +3115,7 @@ async fn handle_wrq<H: Handler>(
 /// Once the client has exchanged packets with the transfer socket, RFC 1350
 /// has it discard anything arriving from anywhere else, so an error from a
 /// fresh socket would be ignored. Delivery is best effort.
-async fn send_transfer_error(sock: &UdpSocket, code: u16, message: &str) {
+async fn send_transfer_error(sock: &TransferSocket, code: u16, message: &str) {
     let error = Packet::ERROR {
         code,
         msg: message.into(),
@@ -2658,7 +3129,7 @@ async fn send_transfer_error(sock: &UdpSocket, code: u16, message: &str) {
 /// The error goes out on the transfer's own socket, for the same reason as in
 /// [`refuse_oversized_upload`].
 async fn stored<T>(
-    sock: &UdpSocket,
+    sock: &TransferSocket,
     filename: &str,
     caught: Result<std::io::Result<T>>,
 ) -> Result<T> {
@@ -2673,7 +3144,7 @@ async fn stored<T>(
 /// the client retransmitting its ACK until its own timeout. The error goes out
 /// on the transfer's own socket, as in [`stored`].
 async fn loaded<T>(
-    sock: &UdpSocket,
+    sock: &TransferSocket,
     filename: &str,
     caught: Result<std::io::Result<T>>,
 ) -> Result<T> {
@@ -2682,7 +3153,7 @@ async fn loaded<T>(
 
 /// What [`stored`] and [`loaded`] share.
 async fn reported<T>(
-    sock: &UdpSocket,
+    sock: &TransferSocket,
     action: &str,
     filename: &str,
     caught: Result<std::io::Result<T>>,
@@ -2712,7 +3183,7 @@ async fn reported<T>(
 /// Accepted, it would be stored whole and taken for a full block. The error
 /// goes out on the transfer's own socket, as in [`refuse_oversized_upload`].
 async fn refuse_oversized_block(
-    sock: &UdpSocket,
+    sock: &TransferSocket,
     block_num: u16,
     len: usize,
     blksize: usize,
@@ -2732,7 +3203,11 @@ async fn refuse_oversized_block(
 /// already talking to it and RFC 1350 has it discard anything arriving from
 /// anywhere else. Returning an error leaves the caller to clean up the staging
 /// file, so nothing oversized is left behind.
-async fn refuse_oversized_upload(sock: &UdpSocket, transferred: u64, limit: u64) -> Result<()> {
+async fn refuse_oversized_upload(
+    sock: &TransferSocket,
+    transferred: u64,
+    limit: u64,
+) -> Result<()> {
     if limit == 0 || transferred <= limit {
         return Ok(());
     }
@@ -2892,6 +3367,27 @@ mod tests {
     fn interface_binding_resolves_linux_loopback() {
         let binding = InterfaceBinding::from_name("lo").expect("Linux loopback interface");
         assert_eq!(binding.name(), "lo");
+    }
+
+    #[tokio::test]
+    async fn an_inbox_drops_what_does_not_fit_until_it_is_read() {
+        let (sender, mut inbox) = Inbox::new();
+        let packet = vec![1u8; 1024 - PACKET_OVERHEAD];
+        let fits = MIN_TRANSFER_BUFFER / 1024;
+        for _ in 0..fits + 10 {
+            sender.deliver(&packet);
+        }
+        assert_eq!(inbox.packets.len(), fits);
+
+        let mut buf = vec![0u8; MAX_PACKET];
+        assert_eq!(inbox.recv(&mut buf).await.unwrap(), packet.len());
+        sender.deliver(&packet);
+        sender.deliver(&packet);
+        assert_eq!(inbox.packets.len(), fits, "room for one more, not two");
+
+        inbox.grow(MIN_TRANSFER_BUFFER + 1024);
+        sender.deliver(&packet);
+        assert_eq!(inbox.packets.len(), fits + 1);
     }
 
     #[test]

@@ -121,6 +121,12 @@ struct Cli {
     #[arg(long)]
     disable_write: bool,
 
+    /// Keep every transfer on the listening port instead of giving each its
+    /// own, for clients behind a stateful firewall or NAT. Departs from
+    /// RFC 1350. On a host with several addresses, use it with --bind.
+    #[arg(long)]
+    single_port: bool,
+
     /// Run without the dashboard: print log lines to stdout, and stop on
     /// SIGTERM or Ctrl+C. Chosen automatically when stdin or stdout is not a
     /// terminal, as under systemd or in a container.
@@ -169,6 +175,7 @@ fn server_config(cli: &Cli) -> ServerConfig {
         enable_write: !cli.disable_write,
         max_concurrent_transfers: cli.max_concurrent_transfers,
         max_upload_bytes: cli.max_upload_size,
+        single_port: cli.single_port,
     }
 }
 
@@ -690,6 +697,12 @@ mod tests {
         let mut argv = vec!["tftp-rs"];
         argv.extend_from_slice(args);
         server_config(&Cli::try_parse_from(argv).expect("arguments"))
+    }
+
+    #[test]
+    fn single_port_is_off_unless_asked_for() {
+        assert!(!config_for(&[]).single_port);
+        assert!(config_for(&["--single-port"]).single_port);
     }
 
     fn test_app() -> App {
