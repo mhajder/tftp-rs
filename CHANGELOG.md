@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.0](https://github.com/mhajder/tftp-rs/compare/v0.5.1...v0.6.0) (2026-12-24)
+
+
+### 🚀 Features
+
+* add a --single-port option ([d111e9c](https://github.com/mhajder/tftp-rs/commit/d111e9c75bc1343e6609c63376d97f2761b36848)), refs [#63](https://github.com/mhajder/tftp-rs/issues/63)
+
+
+### 📦 Build
+
+* **deps:** bump the cargo-dependencies group with 2 updates ([#64](https://github.com/mhajder/tftp-rs/issues/64)) ([98c412f](https://github.com/mhajder/tftp-rs/commit/98c412f66b370cd52ba37dacf2db79b0cde52735))
+
 ## [0.5.1](https://github.com/mhajder/tftp-rs/compare/v0.5.0...v0.5.1) (2026-12-20)
 
 
